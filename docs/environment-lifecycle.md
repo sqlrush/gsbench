@@ -92,7 +92,7 @@ SQL
 ./gsbench init --size 5GB
 ```
 
-dry-run 对每个批量表输出 `current_high_water`、`remaining_rows`；完整完成后 `remaining_rows=0`，真实重跑只验证/补齐对象并执行 `ANALYZE`，不删除行。若先前中断，真实重跑从 `high_water + 1` 继续。要从 5GB 扩到 100GB，先将配置改成下一节的 `max_size_gb = 100`（`profile_cap_gb = 100` 仅供审计），然后执行：
+dry-run 对每个批量表输出 `current_high_water`、`remaining_rows`；它只是逻辑计划行数与已提交高水位的差值，不是成功判据。真实初始化成功应结合 `init SUCCESS`、无错误，以及日志中的 `dataset final_size_bytes` 已进入期望物理目标区间来判断。物理大小达到目标约 95% 后，带权重的 optional 表可以正常停止，即使这些表仍有 `remaining_rows>0`。只有物理大小尚未达到目标区间时，正的 `remaining_rows` 才表示可以继续追加；此前中断也会从 `high_water + 1` 继续。要从 5GB 扩到 100GB，先将配置改成下一节的 `max_size_gb = 100`（`profile_cap_gb = 100` 仅供审计），然后执行：
 
 ```bash
 ./gsbench init --size 100GB --dry-run
@@ -135,7 +135,7 @@ SQL
 ./gsbench init --size 100GB
 ```
 
-完整完成时，dry-run 对各批量表报告 `remaining_rows=0`；中断恢复时报告正数并从各自 `high_water + 1` 追加。要由 100GB 扩到 2TB，先把 `[data] max_size_gb` 改为 `2048`（并可将未强制执行的 `profile_cap_gb` 改为 `2048` 以留下审计记录），确认 2TB 的真实容量条件后执行：
+100GB 的完成判定同样不要求每张表的 `remaining_rows` 为零：检查真实命令的 `init SUCCESS`、无错误和 `dataset final_size_bytes` 的期望物理目标区间。达到约 95% 物理目标后，optional weighted 表留下正的 `remaining_rows` 是正常的；只有物理大小尚未到达该区间时，正数才提示可从各自 `high_water + 1` 继续追加。要由 100GB 扩到 2TB，先把 `[data] max_size_gb` 改为 `2048`（并可将未强制执行的 `profile_cap_gb` 改为 `2048` 以留下审计记录），确认 2TB 的真实容量条件后执行：
 
 ```bash
 ./gsbench init --size 2TB --dry-run
@@ -179,11 +179,11 @@ SQL
 ./gsbench init --size 2TB
 ```
 
-期待 dry-run 显示每表的 `current_high_water` 与 `remaining_rows`；实际重跑从未提交位置继续，完成后没有新增行。2TB 已是硬 CLI 上限，**不能再扩容**：不要尝试更大的 `--size` 或提高 `max_size_gb` 到 2048 以上，解析/配置校验会拒绝它们。若需要不同的全新数据集，先遵循第 5 节的恢复、核验和已批准 schema 删除流程，再以所需但不超过 2TB 的目标重新 `init`。
+期待 dry-run 显示每表的 `current_high_water` 与 `remaining_rows`。2TB 的成功验收看真实 `init SUCCESS`、无错误和 `dataset final_size_bytes` 的期望物理目标区间；达到约 95% 后 optional weighted 表仍有正的 `remaining_rows` 也属正常，不表示失败或必须继续。只有尚未达到物理目标区间时，正数才提示可从未提交位置继续追加。2TB 已是硬 CLI 上限，**不能再扩容**：不要尝试更大的 `--size` 或提高 `max_size_gb` 到 2048 以上，解析/配置校验会拒绝它们。若需要不同的全新数据集，先遵循第 5 节的恢复、核验和已批准 schema 删除流程，再以所需但不超过 2TB 的目标重新 `init`。
 
 ### 增量（可恢复）初始化
 
-初始化创建缺失 schema、表和索引，验证既有对象，并在 `meta_batches` 中为每个填充表记录提交的 `high_water`。重跑同一或更大目标会从高水位后的下一行继续，不重复已提交批次；中断后先执行 `init --dry-run` 可查看 `current_high_water`、`remaining_rows` 和批次数。目标变小不会删除行（输出会报告 `action=no_shrink`）。
+初始化创建缺失 schema、表和索引，验证既有对象，并在 `meta_batches` 中为每个填充表记录提交的 `high_water`。重跑同一或更大目标会从高水位后的下一行继续，不重复已提交批次；中断后先执行 `init --dry-run` 可查看 `current_high_water`、`remaining_rows` 和批次数。`remaining_rows` 仅表示计划差值：达到约 95% 物理目标后 optional weighted 表仍可能为正；只有实际物理大小尚未达到目标区间时，它才表示应继续追加。目标变小不会删除行（输出会报告 `action=no_shrink`）。
 
 `data.reuse_existing` 会被读取，但当前初始化路径并未据此分支；不要把设为 `false` 当作“重新建库”或“清空数据”。需要从零开始时，完成恢复后使用本指南的 `cleanup --data`，再执行 `init`。
 
@@ -247,7 +247,23 @@ replication_conflict_run_idx          vacuum_targets_group_idx
 
 ## 5. 恢复、清理与 schema 删除
 
-先终止带标签的工作负载会话，再恢复未解决的 mutation journal；不带 `--data` 的 `cleanup` 不会删除基准数据。若目标是删除 benchmark schema，使用且仅使用下列删除前安全序列：
+先终止带标签的工作负载会话，再恢复未解决的 mutation journal；不带 `--data` 的 `cleanup` 不会删除基准数据。
+
+### 保留 benchmark 数据的 cleanup
+
+需要停止/恢复残留状态但保留 benchmark schema、表和数据时，执行：
+
+```bash
+./gsbench status
+./gsbench cleanup --dry-run
+./gsbench cleanup
+```
+
+`cleanup --dry-run` 只预览其 stop/restore 动作；`cleanup` 实际停止带标签会话并恢复未解决 journal，但没有 `--data`，因此保留 `data.schema` 和 benchmark 数据。之后可通过 `status`、只读 SQL 或新的已初始化运行继续使用数据。
+
+### 删除 benchmark schema
+
+若目标是删除 benchmark schema，使用且仅使用下列删除前安全序列：
 
 ```bash
 ./gsbench status
