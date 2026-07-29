@@ -168,12 +168,14 @@ ramp，取消 tagged SQL；TP 的未提交事务回滚，已提交 benchmark 余
 ## 连接池与线程池（401–405）
 
 **共同前置 →** 始终预留控制连接，workload 连接都有 run tag；402/404 需 `doctor`
-确认 thread pool，405 还需分布式 pooler views。402 在运行前先执行
-`gsbench run -s 402 --dry-run` 与 `gsbench status`，以显示策略和待恢复动作。**共同停止/恢复 →** 先取消 active，
+确认 thread pool，405 还需分布式 pooler views。402 在运行前可执行
+`gsbench run -s 402 --dry-run`，它只确认场景选择和生命周期；`gsbench status` 只查看
+已有 run 及其恢复状态。真正策略在实际 Prepare 时选择，当前 CLI 预检不展示策略或
+journal 动作。**共同停止/恢复 →** 先取消 active，
 回滚 idle-in-transaction，关闭 tagged 会话，并确认控制连接仍可用。
 
 - **401**：逐步建立 idle、`BEGIN; SELECT 1` 的 idle-in-tx 和循环执行 `SELECT pg_sleep(1)` 的 active tagged 会话 → tagged 会话、连接上限、成功/拒绝建连数 → 按共同恢复顺序。
-- **402**：当前有三种策略。`real` 在已启用且可观测的线程池上，以 `SELECT pg_sleep(1)` 建立 active session，观测 busy worker、等待 session、队列时间；`active_backend_fallback` 在没有可用线程池时仍运行同一负载，但样本不可用，不能把它报告为真实线程池饱和；`enable_with_restart` 仅在管理员能力、单独运行 402、`allow_instance_parameter_change`、`allow_database_restart` 与非空 `restart_command` 全部满足时，journal 执行 `ALTER SYSTEM SET enable_thread_pool TO on` 并重启实例。最后一种有实例参数变更和可用性中断风险，必须先完成本节的 dry-run/status 检查；停止 SQL 后由 journal 逆向该参数变更。
+- **402**：当前有三种策略。`real` 在已启用且可观测的线程池上，以 `SELECT pg_sleep(1)` 建立 active session，观测 busy worker、等待 session、队列时间；`active_backend_fallback` 在没有可用线程池时仍运行同一负载，但样本不可用，不能把它报告为真实线程池饱和；`enable_with_restart` 仅在管理员能力、单独运行 402、`allow_instance_parameter_change`、`allow_database_restart` 与非空 `restart_command` 全部满足时，journal 执行 `ALTER SYSTEM SET enable_thread_pool TO on` 并重启实例。最后一种有实例参数变更和可用性中断风险；策略只能在实际 Prepare 时确定，不能从当前 dry-run/status 预先推断。停止 SQL 后由 journal 逆向该参数变更。
 - **403**：每 worker 循环建立连接、认证、`SELECT 1`、关闭，禁止客户端连接池 → 新连接率、认证/建连延迟、错误 → 停止新建并关闭未结束连接。
 - **404**：多于线程数的 active session 执行 `SELECT pg_sleep(1) WHERE $1>=0`/有界 SQL → 直接看到队列或 busy/total 阈值及 tagged waiter → 取消 active、排空队列、断连。
 - **405（暂未实现）**：仅分布式 + pooler 视图；多 CN session 执行覆盖多 DN 查询 → 必须有 `wait pooler get conn`、`get conn` 或同义 pooler 指标，CN 连接数升高不足 → 取消 CN SQL、关闭 tagged CN 会话，确认 DN 子会话/pooler wait 消失。
