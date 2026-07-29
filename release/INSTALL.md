@@ -37,16 +37,20 @@ uname -m
 amd64 归档：
 
 ```bash
-grep '  gsbench-v1.1.0-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
+grep '  gsbench-v1.1.0-linux-amd64.tar.gz$' SHA256SUMS > gsbench-selected.sha256 && \
+  sha256sum -c gsbench-selected.sha256 && \
+  rm -f gsbench-selected.sha256
 ```
 
 arm64 归档：
 
 ```bash
-grep '  gsbench-v1.1.0-linux-arm64.tar.gz$' SHA256SUMS | sha256sum -c -
+grep '  gsbench-v1.1.0-linux-arm64.tar.gz$' SHA256SUMS > gsbench-selected.sha256 && \
+  sha256sum -c gsbench-selected.sha256 && \
+  rm -f gsbench-selected.sha256
 ```
 
-两种情况都必须只输出所选归档的 `OK`。只有在已下载 `SHA256SUMS` 列出的**全部**发布文件时，才执行全量校验：
+两种情况都必须只输出所选归档的 `OK`。`&&` 确保 `SHA256SUMS` 中缺少相应摘要行时不会继续校验；若校验失败，临时文件会保留供检查，可在确认后手动删除。只有在已下载 `SHA256SUMS` 列出的**全部**发布文件时，才执行全量校验：
 
 ```bash
 sha256sum -c SHA256SUMS
