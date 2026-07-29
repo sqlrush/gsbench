@@ -1,0 +1,5 @@
+/gsbench
+/logs/
+*.out
+*.test
+.DS_Store
