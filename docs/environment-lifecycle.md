@@ -128,7 +128,7 @@ WHERE schemaname = :'schema';
 SQL
 ```
 
-100GB 的同目标重跑与 5GB 相同，可用下列命令确认没有待填充数据后再执行真实命令：
+100GB 的同目标重跑与 5GB 相同；dry-run 只查看计划差值和高水位，不能单独判定初始化是否完成：
 
 ```bash
 ./gsbench init --size 100GB --dry-run
