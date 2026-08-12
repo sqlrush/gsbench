@@ -3,12 +3,6 @@ package gsbench
 import (
 	"context"
 	"fmt"
-	"time"
-)
-
-const (
-	hardParseVisibilityTimeout      = 5 * time.Second
-	hardParseVisibilityPollInterval = 100 * time.Millisecond
 )
 
 // HardParseSample is a direct statement-history counter snapshot.  A sample
@@ -62,53 +56,6 @@ func (databaseHardParseObserver) Sample(ctx context.Context, rt *Runtime, scenar
 	}
 	sample.Available = sample.Node != ""
 	return sample, nil
-}
-
-// waitForHardParseVisibility allows statement_history's asynchronous flush to
-// catch up after short-lived sessions exit. It remains fail-closed: when the
-// bounded wait expires, the latest zero-delta sample is returned for normal
-// evidence evaluation.
-func waitForHardParseVisibility(
-	ctx context.Context,
-	rt *Runtime,
-	observer HardParseObserver,
-	scenario string,
-	before HardParseSample,
-	timeout time.Duration,
-	interval time.Duration,
-) (HardParseSample, error) {
-	if observer == nil {
-		return HardParseSample{}, fmt.Errorf("hard-parse observer is unavailable")
-	}
-	if timeout <= 0 {
-		timeout = hardParseVisibilityTimeout
-	}
-	if interval <= 0 {
-		interval = hardParseVisibilityPollInterval
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	var latest HardParseSample
-	for {
-		sample, err := observer.Sample(ctx, rt, scenario)
-		if err != nil {
-			return HardParseSample{}, err
-		}
-		latest = sample
-		if delta := hardParseDelta(before, sample); delta.Available && delta.Hard > 0 {
-			return sample, nil
-		}
-		select {
-		case <-ctx.Done():
-			return HardParseSample{}, ctx.Err()
-		case <-deadline.C:
-			return latest, nil
-		case <-ticker.C:
-		}
-	}
 }
 
 func hardParseDelta(before, after HardParseSample) HardParseDelta {

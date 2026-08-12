@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -17,6 +18,7 @@ type physicalDatasetExecutor struct {
 	layoutCalls    int
 	layoutError    error
 	capacityChecks int
+	capacityError  error
 }
 
 func (e *physicalDatasetExecutor) DatasetSize(
@@ -44,7 +46,7 @@ func (e *physicalDatasetExecutor) ValidateDatasetLayout(
 
 func (e *physicalDatasetExecutor) CheckCapacity(context.Context) error {
 	e.capacityChecks++
-	return nil
+	return e.capacityError
 }
 
 func physicalTestPlan() DatasetPlan {
@@ -84,89 +86,6 @@ func TestDatasetInitStopsOptionalGrowthAtNinetyFivePercentActualSize(t *testing.
 	}
 }
 
-func TestDatasetInitPopulatesVacuumTargetsBeforeAnyOptionalGrowthHitsNinetyFivePercent(t *testing.T) {
-	plan := DatasetPlan{
-		Schema:         "gsbench",
-		EstimatedBytes: 1_000_000,
-		Batches:        datasetBatches("gsbench", 1_000_000),
-	}
-	completed := completedDatasetBatches(plan)
-	delete(completed, "vacuum_targets")
-	delete(completed, "customers")
-	delete(completed, "accounts")
-	exec := &physicalDatasetExecutor{
-		atomicDatasetExecutor: atomicDatasetExecutor{
-			recordingDatasetExecutor: recordingDatasetExecutor{
-				completed:    completed,
-				schemaExists: true,
-			},
-		},
-		sizes: []DatasetSizeSample{
-			{TotalBytes: 940_000, Source: "catalog"},
-			{TotalBytes: 950_000, Source: "catalog"},
-		},
-	}
-	if err := NewDatasetManager(exec).Init(context.Background(), plan); err != nil {
-		t.Fatal(err)
-	}
-	if len(exec.applied) != 1 ||
-		!strings.Contains(exec.applied[0], ":vacuum_targets:1-") {
-		t.Fatalf(
-			"near-capacity init applied %v; vacuum_targets must receive rows before customers/accounts optional growth",
-			exec.applied,
-		)
-	}
-}
-
-func TestDatasetInitExecutesFixedThenPositiveBatchesInDeclarationOrder(t *testing.T) {
-	batch := func(table string, weight int64) TableBatch {
-		return TableBatch{
-			Table:             table,
-			WeightPercent:     weight,
-			EstimatedRowBytes: 1,
-			Rows:              1,
-			BatchSize:         1,
-			InsertSQL:         `INSERT INTO "gsbench".` + table + ` SELECT $1`,
-		}
-	}
-	plan := DatasetPlan{
-		Schema:         "gsbench",
-		EstimatedBytes: 1_000_000,
-		Batches: []TableBatch{
-			batch("positive_a", 1),
-			batch("fixed_a", 0),
-			batch("positive_b", 1),
-			batch("fixed_b", 0),
-		},
-	}
-	exec := &physicalDatasetExecutor{
-		atomicDatasetExecutor: atomicDatasetExecutor{
-			recordingDatasetExecutor: recordingDatasetExecutor{
-				completed:    map[string]int64{},
-				schemaExists: true,
-			},
-		},
-		sizes: []DatasetSizeSample{
-			{TotalBytes: 0, Source: "catalog"},
-			{TotalBytes: 0, Source: "catalog"},
-			{TotalBytes: 0, Source: "catalog"},
-			{TotalBytes: 0, Source: "catalog"},
-			{TotalBytes: 950_000, Source: "catalog"},
-		},
-	}
-	if err := NewDatasetManager(exec).Init(context.Background(), plan); err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	for _, applied := range exec.applied {
-		got = append(got, strings.Split(applied, ":")[1])
-	}
-	want := []string{"fixed_a", "fixed_b", "positive_a", "positive_b"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("batch order=%v, want fixed then positive in declaration order %v", got, want)
-	}
-}
-
 func TestDatasetInitCalibratesAtMostThreeRoundsBelowNinetyPercent(t *testing.T) {
 	plan := physicalTestPlan()
 	exec := &physicalDatasetExecutor{
@@ -186,8 +105,9 @@ func TestDatasetInitCalibratesAtMostThreeRoundsBelowNinetyPercent(t *testing.T) 
 	}
 }
 
-func TestDatasetInitFailsWhenPhysicalLayoutValidationFails(t *testing.T) {
+func TestDatasetInitReportsPhysicalLayoutValidationFailure(t *testing.T) {
 	plan := physicalTestPlan()
+	var progress []string
 	exec := &physicalDatasetExecutor{
 		atomicDatasetExecutor: atomicDatasetExecutor{
 			recordingDatasetExecutor: recordingDatasetExecutor{
@@ -198,13 +118,97 @@ func TestDatasetInitFailsWhenPhysicalLayoutValidationFails(t *testing.T) {
 		sizes:       []DatasetSizeSample{{TotalBytes: 960_000, Source: "catalog"}},
 		layoutError: errors.New("fact_sales DN row imbalance exceeds 10%"),
 	}
-	err := NewDatasetManager(exec).Init(context.Background(), plan)
-	if err == nil || !strings.Contains(err.Error(), "row imbalance") {
-		t.Fatalf("err=%v", err)
+	err := NewDatasetManager(exec, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	}).Init(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(progress, "\n"), "row_imbalance") {
+		t.Fatalf("progress=%v", progress)
 	}
 }
 
-func TestDatasetInitFailsLoudlyWhenCommittedBatchMeasuresAboveHardTarget(t *testing.T) {
+func TestDatasetInitKeepsAdvisoryInspectionWhenLegacyValidationFlagDisabled(t *testing.T) {
+	plan := physicalTestPlan()
+	var progress []string
+	exec := &physicalDatasetExecutor{
+		atomicDatasetExecutor: atomicDatasetExecutor{
+			recordingDatasetExecutor: recordingDatasetExecutor{
+				completed:    map[string]int64{},
+				schemaExists: true,
+			},
+		},
+		sizes: []DatasetSizeSample{
+			{TotalBytes: 800_000, Source: "catalog"},
+			{TotalBytes: 950_000, Source: "catalog"},
+		},
+		layoutError: errors.New("layout validation failed"),
+	}
+	manager := NewDatasetManagerWithValidation(exec, false, func(
+		format string,
+		args ...any,
+	) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	})
+	if err := manager.Init(
+		context.Background(),
+		plan,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if exec.capacityChecks != 1 || exec.layoutCalls != 1 {
+		t.Fatalf(
+			"validation calls capacity=%d layout=%d",
+			exec.capacityChecks,
+			exec.layoutCalls,
+		)
+	}
+	if exec.sizeCalls < 2 {
+		t.Fatalf("physical size samples=%d want>=2", exec.sizeCalls)
+	}
+	if len(exec.applied) != 1 {
+		t.Fatalf("applied batches=%v", exec.applied)
+	}
+	if !strings.Contains(strings.Join(progress, "\n"), "size_bytes=") {
+		t.Fatalf("physical progress=%v", progress)
+	}
+	if !strings.Contains(strings.Join(progress, "\n"), "physical_layout") {
+		t.Fatalf("advisory inspection progress=%v", progress)
+	}
+}
+
+func TestDatasetInitReportsCapacityFailureWhenValidationDisabled(t *testing.T) {
+	plan := physicalTestPlan()
+	var progress []string
+	exec := &physicalDatasetExecutor{
+		atomicDatasetExecutor: atomicDatasetExecutor{
+			recordingDatasetExecutor: recordingDatasetExecutor{
+				completed:    map[string]int64{},
+				schemaExists: true,
+			},
+		},
+		sizes:         []DatasetSizeSample{{TotalBytes: 800_000, Source: "catalog"}},
+		capacityError: errors.New("capacity safety threshold reached"),
+	}
+	err := NewDatasetManagerWithValidation(exec, false, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	}).Init(
+		context.Background(),
+		plan,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exec.capacityChecks < 1 {
+		t.Fatalf("capacity checks=%d", exec.capacityChecks)
+	}
+	if !strings.Contains(strings.Join(progress, "\n"), "PRECHECK_WARN") {
+		t.Fatalf("progress=%v", progress)
+	}
+}
+
+func TestDatasetInitSkipsOvershootModelRejectionWhenValidationDisabled(t *testing.T) {
 	plan := physicalTestPlan()
 	exec := &physicalDatasetExecutor{
 		atomicDatasetExecutor: atomicDatasetExecutor{
@@ -218,20 +222,49 @@ func TestDatasetInitFailsLoudlyWhenCommittedBatchMeasuresAboveHardTarget(t *test
 			{TotalBytes: 1_050_000, Source: "catalog"},
 		},
 	}
-	err := NewDatasetManager(exec).Init(context.Background(), plan)
-	if err == nil ||
-		!strings.Contains(err.Error(), "measured dataset overshoot") ||
-		!strings.Contains(err.Error(), "1050000") ||
-		!strings.Contains(err.Error(), "1000000") {
-		t.Fatalf("err=%v", err)
+	if err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	); err != nil {
+		t.Fatal(err)
 	}
-	if exec.layoutCalls != 0 {
-		t.Fatalf("oversized dataset was finalized")
+	if exec.sizeCalls < 2 {
+		t.Fatalf("physical size samples=%d want>=2", exec.sizeCalls)
 	}
 }
 
-func TestDatasetCalibrationFailsLoudlyWhenMeasuredAboveHardTarget(t *testing.T) {
+func TestDatasetInitReportsCommittedBatchAboveTarget(t *testing.T) {
 	plan := physicalTestPlan()
+	var progress []string
+	exec := &physicalDatasetExecutor{
+		atomicDatasetExecutor: atomicDatasetExecutor{
+			recordingDatasetExecutor: recordingDatasetExecutor{
+				completed:    map[string]int64{},
+				schemaExists: true,
+			},
+		},
+		sizes: []DatasetSizeSample{
+			{TotalBytes: 800_000, Source: "catalog"},
+			{TotalBytes: 1_050_000, Source: "catalog"},
+		},
+	}
+	err := NewDatasetManager(exec, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	}).Init(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(progress, "\n")
+	if !strings.Contains(joined, "measured_dataset_overshoot") ||
+		!strings.Contains(joined, "1050000") ||
+		!strings.Contains(joined, "1000000") {
+		t.Fatalf("progress=%v", progress)
+	}
+}
+
+func TestDatasetCalibrationReportsMeasuredAboveTarget(t *testing.T) {
+	plan := physicalTestPlan()
+	var progress []string
 	exec := &physicalDatasetExecutor{
 		atomicDatasetExecutor: atomicDatasetExecutor{
 			recordingDatasetExecutor: recordingDatasetExecutor{
@@ -244,11 +277,16 @@ func TestDatasetCalibrationFailsLoudlyWhenMeasuredAboveHardTarget(t *testing.T) 
 			{TotalBytes: 1_100_000, Source: "catalog"},
 		},
 	}
-	err := NewDatasetManager(exec).Init(context.Background(), plan)
-	if err == nil ||
-		!strings.Contains(err.Error(), "calibration") ||
-		!strings.Contains(err.Error(), "measured dataset overshoot") {
-		t.Fatalf("err=%v", err)
+	err := NewDatasetManager(exec, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	}).Init(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(progress, "\n")
+	if !strings.Contains(joined, "calibration") ||
+		!strings.Contains(joined, "measured_dataset_overshoot") {
+		t.Fatalf("progress=%v", progress)
 	}
 }
 

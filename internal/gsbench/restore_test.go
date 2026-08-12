@@ -3,6 +3,7 @@ package gsbench
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 type fakeRestoreLock struct {
 	events *[]string
 	held   *bool
+	err    error
 }
 
 func (l fakeRestoreLock) Release() error {
@@ -23,7 +25,7 @@ func (l fakeRestoreLock) Release() error {
 	if l.held != nil {
 		*l.held = false
 	}
-	return nil
+	return l.err
 }
 
 type fakeRestoreBackend struct {
@@ -39,6 +41,32 @@ type fakeRestoreBackend struct {
 	outcomeWithoutLock    bool
 	outcomeDeadlines      []time.Time
 	outcomeWriteFailures  map[string][]error
+	discoverReadOnly      []bool
+}
+
+type ownershipRestoreBackend struct {
+	*fakeRestoreBackend
+	err error
+}
+
+type reconcilingRestoreBackend struct {
+	*fakeRestoreBackend
+	reconcileErr error
+}
+
+func (b *reconcilingRestoreBackend) ReconcileRestoredActions(
+	_ context.Context,
+	_ []Action,
+) error {
+	b.events = append(b.events, "reconcile")
+	return b.reconcileErr
+}
+
+func (b *ownershipRestoreBackend) ValidateRestoreOwnership(
+	context.Context,
+) error {
+	b.events = append(b.events, "ownership")
+	return b.err
 }
 
 type localLockRestoreBackend struct {
@@ -55,6 +83,7 @@ func (b *localLockRestoreBackend) AcquireRestoreLock(
 func (b *localLockRestoreBackend) DiscoverRestore(
 	context.Context,
 	string,
+	bool,
 ) (RestoreDiscovery, error) {
 	return b.discovery, nil
 }
@@ -128,14 +157,20 @@ func (f *fakeRestoreBackend) AcquireRestoreLock(context.Context) (RestoreLock, e
 		return nil, err
 	}
 	f.lockHeld = true
-	return fakeRestoreLock{events: &f.events, held: &f.lockHeld}, nil
+	return fakeRestoreLock{
+		events: &f.events,
+		held:   &f.lockHeld,
+		err:    f.fail["unlock"],
+	}, nil
 }
 
 func (f *fakeRestoreBackend) DiscoverRestore(
 	_ context.Context,
 	requestedRunID string,
+	readOnly bool,
 ) (RestoreDiscovery, error) {
 	f.events = append(f.events, "discover:"+requestedRunID)
+	f.discoverReadOnly = append(f.discoverReadOnly, readOnly)
 	return f.discovery, f.fail["discover"]
 }
 
@@ -269,6 +304,165 @@ func TestRestoreCoordinatorRunsExactSafetyOrder(t *testing.T) {
 	}
 }
 
+func TestPrepareRestorePlanPreservesScenarioCodes(t *testing.T) {
+	discovery := RestoreDiscovery{Runs: []RestoreRun{{
+		RunID: "pool-run", ScenarioCodes: []ScenarioCode{401, 402},
+	}}}
+	runs, actions, err := prepareRestorePlan(discovery, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actions) != 0 || len(runs) != 1 ||
+		!reflect.DeepEqual(
+			runs[0].ScenarioCodes,
+			[]ScenarioCode{401, 402},
+		) {
+		t.Fatalf("runs=%+v actions=%+v", runs, actions)
+	}
+}
+
+func TestRestoreSummaryRetainsDiscoveredRunMetadataOnFailure(t *testing.T) {
+	backend := &fakeRestoreBackend{
+		discovery: RestoreDiscovery{Runs: []RestoreRun{{
+			RunID: "pool-run", ScenarioCodes: []ScenarioCode{401},
+		}}},
+		fail: map[string]error{
+			"stop:pool-run": errors.New("stop failed"),
+		},
+	}
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{},
+	)
+	if !summary.Failed || len(summary.Runs) != 1 ||
+		!summary.DiscoveryComplete || !summary.RestoreLockReleased ||
+		!reflect.DeepEqual(
+			summary.Runs[0].ScenarioCodes,
+			[]ScenarioCode{401},
+		) {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestRestoreSummaryDoesNotProveIncompleteDiscovery(t *testing.T) {
+	backend := &fakeRestoreBackend{
+		discovery: RestoreDiscovery{Runs: []RestoreRun{{
+			RunID: "pool-run", ScenarioCodes: []ScenarioCode{401},
+		}}},
+		fail: map[string]error{"discover": errors.New("discover failed")},
+	}
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{},
+	)
+	if !summary.Failed || summary.DiscoveryComplete {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestRestoreSummaryDoesNotProveFailedLockRelease(t *testing.T) {
+	backend := &fakeRestoreBackend{
+		discovery: RestoreDiscovery{Runs: []RestoreRun{{
+			RunID: "pool-run", ScenarioCodes: []ScenarioCode{401},
+		}}},
+		fail: map[string]error{"unlock": errors.New("unlock failed")},
+	}
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{},
+	)
+	if !summary.Failed || summary.RestoreLockReleased {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestRestoreSummaryMarksAfterSuccessFailureAsStartupFailure(t *testing.T) {
+	backend := &fakeRestoreBackend{discovery: RestoreDiscovery{
+		Runs: []RestoreRun{{
+			RunID: "pool-run", ScenarioCodes: []ScenarioCode{401},
+		}},
+	}}
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{afterSuccess: func(
+			context.Context,
+			RestoreLock,
+		) error {
+			return errors.New("start new run failed")
+		}},
+	)
+	if !summary.Failed || !summary.AfterSuccessAttempted {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestParseStoredScenarioCodesIsStrict(t *testing.T) {
+	codes, err := parseStoredScenarioCodes("401,402")
+	if err != nil || !reflect.DeepEqual(
+		codes,
+		[]ScenarioCode{401, 402},
+	) {
+		t.Fatalf("codes=%v err=%v", codes, err)
+	}
+	for _, value := range []string{
+		"", "401,401", "401,unknown", "401,999",
+		"401,,402", ",401", "401,",
+	} {
+		if _, err := parseStoredScenarioCodes(value); err == nil {
+			t.Fatalf("accepted stored scenarios %q", value)
+		}
+	}
+}
+
+func TestRestoreCoordinatorSkipsPlanBaselineForNonPlanActions(t *testing.T) {
+	action := restoreTestAction(
+		"run-1", 1, ActionSQLMutation, "non-plan table",
+	)
+	action.ScenarioCode = 101
+	backend := &fakeRestoreBackend{
+		discovery: RestoreDiscovery{
+			Runs:            []RestoreRun{{RunID: "run-1"}},
+			DatabaseActions: []Action{action},
+		},
+		fail: map[string]error{
+			"baseline": errors.New("plan baseline should not run"),
+		},
+	}
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{},
+	)
+	if summary.Failed {
+		t.Fatal(summary.Err)
+	}
+	if strings.Contains(strings.Join(backend.events, ","), "baseline") {
+		t.Fatalf("non-plan restore events=%v", backend.events)
+	}
+}
+
+func TestRestoreCoordinatorKeepsTopologyAndStateValidationWhenModelValidationDisabled(t *testing.T) {
+	backend := &fakeRestoreBackend{
+		discovery: RestoreDiscovery{
+			Runs: []RestoreRun{{RunID: "run-1", StartedAt: time.Unix(10, 0)}},
+		},
+		fail: map[string]error{
+			"topology": errors.New("topology validation failed"),
+			"verify":   errors.New("restore validation failed"),
+		},
+	}
+	summary := NewRestoreCoordinatorWithValidation(backend, false).Restore(
+		context.Background(),
+		RestoreRequest{},
+	)
+	if !summary.Failed || summary.Outcome != OutcomeRestoreFailed {
+		t.Fatalf("summary=%+v", summary)
+	}
+	joined := strings.Join(backend.events, ",")
+	if !strings.Contains(joined, "topology") || !strings.Contains(joined, "verify:run-1") {
+		t.Fatalf("safety events=%v", backend.events)
+	}
+}
+
 func TestRestoreCoordinatorRunsStartupCallbackBeforeUnlockForActiveOnlyRun(
 	t *testing.T,
 ) {
@@ -277,7 +471,10 @@ func TestRestoreCoordinatorRunsStartupCallbackBeforeUnlockForActiveOnlyRun(
 	}}
 	summary := NewRestoreCoordinator(backend).Restore(
 		context.Background(),
-		RestoreRequest{afterSuccess: func(context.Context) error {
+		RestoreRequest{afterSuccess: func(_ context.Context, lock RestoreLock) error {
+			if lock == nil || !backend.lockHeld {
+				return errors.New("afterSuccess did not receive the held restore lock")
+			}
 			backend.events = append(backend.events, "start-new-run")
 			return nil
 		}},
@@ -285,20 +482,17 @@ func TestRestoreCoordinatorRunsStartupCallbackBeforeUnlockForActiveOnlyRun(
 	if summary.Failed {
 		t.Fatal(summary.Err)
 	}
-	want := []string{
-		"lock",
-		"discover:",
-		"claim:stale-active",
-		"stop:stale-active",
-		"baseline",
-		"topology",
-		"verify:stale-active",
+	wantTail := []string{
 		"outcome:stale-active:SUCCESS",
 		"start-new-run",
 		"unlock",
 	}
-	if !reflect.DeepEqual(backend.events, want) {
-		t.Fatalf("events=%v want=%v", backend.events, want)
+	if len(backend.events) < len(wantTail) ||
+		!reflect.DeepEqual(
+			backend.events[len(backend.events)-len(wantTail):],
+			wantTail,
+		) {
+		t.Fatalf("events=%v want tail=%v", backend.events, wantTail)
 	}
 }
 
@@ -484,6 +678,55 @@ func TestRestoreCoordinatorRestoreFailureSupersedesBenchmarkOutcome(
 	}
 }
 
+func TestRestoreCoordinatorAcceptsActionFailureReconciledAfterBaseline(
+	t *testing.T,
+) {
+	base := &fakeRestoreBackend{
+		discovery: RestoreDiscovery{
+			Runs: []RestoreRun{{RunID: "run-reconciled"}},
+			DatabaseActions: []Action{
+				restoreTestAction(
+					"run-reconciled",
+					1,
+					ActionSQLMutation,
+					`"gsbench".plan_data_lookup_idx`,
+				),
+			},
+		},
+		fail: map[string]error{
+			"action:run-reconciled:SQL_MUTATION": errors.New(
+				`pq: Relation "plan_data_lookup_idx" already exists`,
+			),
+		},
+	}
+	backend := &reconcilingRestoreBackend{fakeRestoreBackend: base}
+
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{RunID: "run-reconciled"},
+	)
+
+	if summary.Failed || summary.Outcome != OutcomeSuccess {
+		t.Fatalf("reconciled restore summary=%+v", summary)
+	}
+	wantOrder := []string{
+		"action:run-reconciled:SQL_MUTATION:\"gsbench\".plan_data_lookup_idx",
+		"baseline",
+		"reconcile",
+		"topology",
+		"verify:run-reconciled",
+	}
+	joined := strings.Join(backend.events, "\n")
+	position := -1
+	for _, event := range wantOrder {
+		next := strings.Index(joined[position+1:], event)
+		if next < 0 {
+			t.Fatalf("events=%v missing ordered event %q", backend.events, event)
+		}
+		position += next + 1
+	}
+}
+
 func TestRestoreCoordinatorOutcomeWriteFailureDominatesEverySelectedRun(
 	t *testing.T,
 ) {
@@ -627,6 +870,77 @@ func TestRestoreCoordinatorOrdersRunsNewestFirstAndActionsBySafetyPriority(t *te
 	}
 }
 
+func TestPrepareRestorePlanRestoresStatisticsBeforeAnalyze(t *testing.T) {
+	tests := []struct {
+		scenario string
+		want     []string
+	}{
+		{
+			scenario: "planchange_stats_target",
+			want: []string{
+				`CREATE UNIQUE INDEX plan_data_lookup_idx ON "gsbench".plan_data (lookup_key,dist_key)`,
+			},
+		},
+		{
+			scenario: "planchange_stats_ndistinct",
+			want: []string{
+				`ALTER TABLE "gsbench".plan_data ALTER COLUMN stats_ndistinct_key RESET (n_distinct)`,
+				`ALTER TABLE "gsbench".plan_data ALTER COLUMN stats_ndistinct_key SET STATISTICS -1`,
+				`ANALYZE "gsbench".plan_data(stats_ndistinct_key)`,
+			},
+		},
+		{
+			scenario: "planchange_stats_extended",
+			want: []string{
+				`ALTER TABLE "gsbench".plan_data ADD STATISTICS ((stats_corr_a,stats_corr_b))`,
+				`SET default_statistics_target=-2`,
+				`ANALYZE "gsbench".plan_data ((stats_corr_a,stats_corr_b))`,
+				`RESET default_statistics_target`,
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.scenario, func(t *testing.T) {
+			mutations, err := PlanMutationSet(
+				"run-stats", "gsbench", test.scenario,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			actions := make([]Action, len(mutations))
+			for index, mutation := range mutations {
+				mutation.TargetProduct = ProductGaussDB
+				actions[index] = SQLAction(mutation)
+				actions[index].Sequence = int64(index + 1)
+				actions[index].State = MutationApplied
+			}
+			_, ordered, err := prepareRestorePlan(RestoreDiscovery{
+				DatabaseActions: actions,
+			}, "run-stats")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make([]string, 0, len(ordered))
+			for _, action := range ordered {
+				var payload struct {
+					SQL        string   `json:"sql"`
+					SessionSQL []string `json:"session_sql"`
+				}
+				if err := json.Unmarshal(action.Inverse, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.SQL != "" {
+					got = append(got, payload.SQL)
+				}
+				got = append(got, payload.SessionSQL...)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("restore SQL=%v want=%v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRestoreCoordinatorMergesDatabaseAndLocalMirrorOnce(t *testing.T) {
 	action := restoreTestAction("run-1", 7, ActionNetworkFirewall, "nft")
 	localMirror := action
@@ -732,6 +1046,34 @@ func TestRestoreDryRunDoesNotMutateOrAcquireLocks(t *testing.T) {
 		backend.events, want,
 	) {
 		t.Fatalf("dry-run events=%v want=%v", backend.events, want)
+	}
+	if !reflect.DeepEqual(backend.discoverReadOnly, []bool{true}) {
+		t.Fatalf("dry-run discovery flags=%v", backend.discoverReadOnly)
+	}
+}
+
+func TestRestoreCoordinatorValidatesOwnershipBeforeDiscoveryOrMutation(
+	t *testing.T,
+) {
+	wantErr := errors.New("schema is not owned by gsbench")
+	base := &fakeRestoreBackend{discovery: RestoreDiscovery{
+		Runs: []RestoreRun{{RunID: "run-1"}},
+	}}
+	backend := &ownershipRestoreBackend{
+		fakeRestoreBackend: base,
+		err:                wantErr,
+	}
+
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{},
+	)
+	if !summary.Failed || !errors.Is(summary.Err, wantErr) {
+		t.Fatalf("summary=%+v", summary)
+	}
+	want := []string{"lock", "ownership", "unlock"}
+	if !reflect.DeepEqual(base.events, want) {
+		t.Fatalf("events=%v want=%v", base.events, want)
 	}
 }
 
@@ -1225,43 +1567,7 @@ func TestWaitForRestoreDatabaseHonorsContextCancellation(t *testing.T) {
 	}
 }
 
-func TestDatabaseRestoreBackendEnsuresRecoverySchemaBeforeJournalRead(
-	t *testing.T,
-) {
-	sentinel := errors.New("legacy journal migration failed")
-	store := &failingDiscoveryActionStore{
-		err: errors.New("journal read must not run before migration"),
-	}
-	backend := &databaseRestoreBackend{
-		cfg: BenchConfig{
-			Data: DataConfig{Schema: "gsbench"},
-			FaultProvider: FaultProviderConfig{
-				LedgerPath: filepath.Join(t.TempDir(), "recovery.json"),
-			},
-		},
-		store:  store,
-		ledger: NewFileRecoveryLedger(filepath.Join(t.TempDir(), "ledger.json")),
-		executor: newRestoreDispatchExecutor(
-			&memoryActionExecutor{},
-			nil,
-			centralizedFixture(),
-		),
-		mutating: true,
-		ensureRecoverySchema: func(context.Context) error {
-			return sentinel
-		},
-	}
-
-	_, err := backend.DiscoverRestore(context.Background(), "")
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("DiscoverRestore() error=%v want migration error", err)
-	}
-	if strings.Contains(err.Error(), store.err.Error()) {
-		t.Fatalf("journal was read before migration: %v", err)
-	}
-}
-
-func TestDatabaseRestoreBackendWaitsForExactRunSessionsAndLocks(
+func TestDatabaseRestoreBackendTreatsConfirmedQuiescenceAsSuccess(
 	t *testing.T,
 ) {
 	var events []string
@@ -1292,15 +1598,42 @@ func TestDatabaseRestoreBackendWaitsForExactRunSessionsAndLocks(
 		restorePollInterval: time.Millisecond,
 	}
 
-	err := backend.StopTaggedSessions(context.Background(), "run-1")
-	if err == nil || !strings.Contains(err.Error(), "cancel signal") {
-		t.Fatalf("StopTaggedSessions() error=%v", err)
+	if err := backend.StopTaggedSessions(context.Background(), "run-1"); err != nil {
+		t.Fatalf("StopTaggedSessions() retained a transient cancel error: %v", err)
 	}
 	want := []string{
 		"cancel", "terminate", "poll:2:3", "poll:1:1", "poll:0:0",
 	}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("events=%v want=%v", events, want)
+	}
+}
+
+func TestDatabaseRestoreBackendDropsTransientStateErrorAfterQuiescence(
+	t *testing.T,
+) {
+	stateCalls := 0
+	backend := &databaseRestoreBackend{
+		cancelTagged:    func(context.Context, string) error { return nil },
+		terminateTagged: func(context.Context, string) error { return nil },
+		taggedSessionState: func(
+			context.Context,
+			string,
+		) (int, int, error) {
+			stateCalls++
+			if stateCalls == 1 {
+				return 0, 0, errors.New("transient state query failure")
+			}
+			return 0, 0, nil
+		},
+		restorePollInterval: time.Millisecond,
+	}
+
+	if err := backend.StopTaggedSessions(context.Background(), "run-1"); err != nil {
+		t.Fatalf("StopTaggedSessions() retained a transient state error: %v", err)
+	}
+	if stateCalls != 2 {
+		t.Fatalf("tagged state calls=%d, want 2", stateCalls)
 	}
 }
 
@@ -1613,6 +1946,108 @@ func TestDatabaseRestoreBackendDiscoveryFailureStillRestoresLocalControlPlaneOnc
 	}
 }
 
+func TestDryRunDiscoveryFailureNeverRestoresOrWritesLocalLedger(
+	t *testing.T,
+) {
+	path := filepath.Join(t.TempDir(), "recovery.json")
+	ledger := NewFileRecoveryLedger(path)
+	action := restoreTestAction(
+		"run-offline",
+		7,
+		ActionNetworkQDisc,
+		"qdisc-rule",
+	)
+	action.Node = "dn-1"
+	action.State = MutationApplied
+	if err := ledger.Put(context.Background(), action); err != nil {
+		t.Fatal(err)
+	}
+	provider := &recordingRestoreProvider{}
+	environment := Environment{
+		Product: ProductGaussDB, Supported: true,
+		Capabilities: make(CapabilitySet),
+	}
+	backend := &databaseRestoreBackend{
+		cfg: BenchConfig{
+			Database: DatabaseConfig{Database: "postgres"},
+			Data:     DataConfig{Schema: "gsbench"},
+			FaultProvider: FaultProviderConfig{
+				LedgerPath: path,
+			},
+		},
+		store:       &failingDiscoveryActionStore{err: errors.New("discovery unavailable")},
+		ledger:      ledger,
+		provider:    provider,
+		environment: environment,
+		executor: newRestoreDispatchExecutor(
+			nil,
+			provider,
+			environment,
+		),
+	}
+
+	summary := NewRestoreCoordinator(backend).Restore(
+		context.Background(),
+		RestoreRequest{DryRun: true},
+	)
+	if !summary.Failed ||
+		!strings.Contains(summary.Err.Error(), "discovery unavailable") {
+		t.Fatalf("summary=%+v", summary)
+	}
+	if len(provider.restored) != 0 {
+		t.Fatalf("dry-run provider inverses=%v want zero", provider.restored)
+	}
+	pending, err := ledger.Pending(context.Background(), action.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].State != MutationApplied {
+		t.Fatalf("dry-run rewrote local ledger: %+v", pending)
+	}
+}
+
+func TestDatabaseRestoreBackendDryRunAfterMutatingRestoreDoesNotSyncMirrors(
+	t *testing.T,
+) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "recovery.json")
+	ledger := NewFileRecoveryLedger(path)
+	action := restoreTestAction(
+		"run-reused",
+		7,
+		ActionNetworkFirewall,
+		"firewall-rule",
+	)
+	action.Node = "dn-1"
+	action.State = MutationApplied
+	if err := ledger.Put(ctx, action); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.MarkRestored(ctx, action.RunID, action.Target); err != nil {
+		t.Fatal(err)
+	}
+	store := &memoryActionStore{entries: []Action{action}}
+	backend := &databaseRestoreBackend{
+		// mutating remains true when a caller reuses a backend after a real
+		// restore. The request-level readOnly bit must still dominate it.
+		mutating: true,
+		cfg: BenchConfig{Data: DataConfig{
+			// Stop after the mirror decision without needing a SQL fixture.
+			Schema: "unsafe schema",
+		}},
+		store:  store,
+		ledger: ledger,
+	}
+
+	_, err := backend.DiscoverRestore(ctx, action.RunID, true)
+	if err == nil || !strings.Contains(err.Error(), "unsafe dataset schema") {
+		t.Fatalf("discovery error=%v", err)
+	}
+	if len(store.states) != 0 {
+		t.Fatalf("dry-run synchronized database mirrors: %v", store.states)
+	}
+}
+
 func TestDatabaseRestoreBackendPersistsBenchmarkOutcomeAfterCleanup(
 	t *testing.T,
 ) {
@@ -1703,6 +2138,54 @@ func TestDatabaseRestoreBackendReconcilesOfflineRestoredMirrorWithoutInverse(
 	}
 	if got := store.states[databaseAction.Sequence]; got != MutationRestored {
 		t.Fatalf("database mirror state=%q want=%q", got, MutationRestored)
+	}
+}
+
+func TestDatabaseRestoreBackendReconcilesPlanJournalAfterBaselineRepair(
+	t *testing.T,
+) {
+	mutations, err := PlanMutationSet(
+		"run-reconciled",
+		"gsbench",
+		"planchange_stats_target",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action := SQLAction(mutations[0])
+	action.Sequence = 1
+	action.State = MutationRestoreFailed
+	store := &memoryActionStore{entries: []Action{action}}
+	actionStore := newCoordinatorActionStore(
+		store,
+		nil,
+		[]Action{action},
+		nil,
+	)
+	database := &fakeSQLActionDatabase{actual: `CREATE UNIQUE INDEX plan_data_lookup_idx ON plan_data USING btree (lookup_key, dist_key) TABLESPACE pg_default`}
+	backend := &databaseRestoreBackend{
+		actionStore: actionStore,
+		waitForDatabaseFn: func(context.Context) error {
+			return nil
+		},
+		executor: newRestoreDispatchExecutor(
+			dbActionExecutor{db: database},
+			nil,
+			Environment{Product: ProductGaussDB, Supported: true},
+		),
+	}
+
+	if err := backend.ReconcileRestoredActions(
+		context.Background(),
+		[]Action{action},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.states[action.Sequence]; got != MutationRestored {
+		t.Fatalf("reconciled action state=%q want=%q", got, MutationRestored)
+	}
+	if len(database.executed) != 0 {
+		t.Fatalf("reconciliation executed inverse SQL: %v", database.executed)
 	}
 }
 

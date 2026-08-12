@@ -35,6 +35,11 @@ type LockDefinition struct {
 	WaiterTransactional bool
 	ChainRows           []int
 	ChainTags           []string
+	Waiters             []LockWaiterRole
+	ExpectedEdges       []LockExpectedEdge
+	RequestedSessions   int
+	RequestedChainDepth int
+	BranchLengths       []int
 }
 
 type LockEvidence struct {
@@ -51,6 +56,16 @@ type LockEvidence struct {
 
 type lockRollback interface{ Rollback() error }
 type lockClose interface{ Close() error }
+type lockSQLExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+type lockWaiterSession struct {
+	role     LockWaiterRole
+	conn     lockClose
+	tx       lockRollback
+	executor lockSQLExecutor
+}
 
 // LockEngine owns exactly the tagged sessions it opens. The stop path is kept
 // intentionally small and ordered so a waiter never keeps a blocker alive.
@@ -58,12 +73,18 @@ type LockEngine struct {
 	definition LockDefinition
 	runtime    *Runtime
 
-	holderConn *TaggedConn
-	waiterConn *TaggedConn
-	holderTx   lockRollback
-	waiterTx   lockRollback
-	chainTx    []lockRollback
-	chainConn  []*TaggedConn
+	holderConn           *TaggedConn
+	waiterConn           *TaggedConn
+	holderTx             lockRollback
+	waiterTx             lockRollback
+	chainTx              []lockRollback
+	chainConn            []*TaggedConn
+	configuredWaiters    []*lockWaiterSession
+	openConfiguredWaiter func(
+		context.Context,
+		*Runtime,
+		LockWaiterRole,
+	) (*lockWaiterSession, error)
 
 	cancelHolder func()
 	cancelWaiter func()
@@ -130,9 +151,11 @@ func firstLockSQLCount(definition LockDefinition) int {
 	return len(definition.HolderSQL)
 }
 
-func executeLockSQL(ctx context.Context, executor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, statements []string) error {
+func executeLockSQL(
+	ctx context.Context,
+	executor lockSQLExecutor,
+	statements []string,
+) error {
 	for _, statement := range statements {
 		if _, err := executor.ExecContext(ctx, statement); err != nil {
 			return err
@@ -142,6 +165,9 @@ func executeLockSQL(ctx context.Context, executor interface {
 }
 
 func (e *LockEngine) Ramp(ctx context.Context, rt *Runtime) error {
+	if len(e.definition.Waiters) > 0 {
+		return e.rampConfiguredWaiters(ctx, rt)
+	}
 	if e.definition.Deadlock {
 		return e.rampDeadlock(ctx, rt)
 	}
@@ -149,6 +175,104 @@ func (e *LockEngine) Ramp(ctx context.Context, rt *Runtime) error {
 		return e.rampRowChain(ctx, rt)
 	}
 	return e.rampWaiter(ctx, rt)
+}
+
+func openConfiguredLockWaiter(
+	ctx context.Context,
+	rt *Runtime,
+	scenario string,
+	role LockWaiterRole,
+) (*lockWaiterSession, error) {
+	if rt == nil || rt.Database == nil {
+		return nil, fmt.Errorf("lock runtime database is unavailable")
+	}
+	conn, err := rt.Database.OpenTagged(
+		ctx,
+		rt.RunID,
+		scenario,
+		role.Tag,
+	)
+	if err != nil {
+		return nil, err
+	}
+	session := &lockWaiterSession{role: role, conn: conn}
+	if !role.Transactional {
+		session.executor = conn.Conn
+		return session, nil
+	}
+	tx, err := conn.Conn.BeginTx(ctx, nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	session.tx = tx
+	session.executor = tx
+	return session, nil
+}
+
+func (e *LockEngine) startConfiguredWaiters(
+	ctx context.Context,
+	rt *Runtime,
+) error {
+	waitCtx, cancel := context.WithCancel(ctx)
+	e.cancelWaiter = cancel
+	opener := e.openConfiguredWaiter
+	if opener == nil {
+		opener = func(
+			openCtx context.Context,
+			runtime *Runtime,
+			role LockWaiterRole,
+		) (*lockWaiterSession, error) {
+			return openConfiguredLockWaiter(
+				openCtx,
+				runtime,
+				e.definition.Name,
+				role,
+			)
+		}
+	}
+	for _, role := range e.definition.Waiters {
+		session, err := opener(waitCtx, rt, role)
+		if err != nil {
+			return fmt.Errorf("waiter %s open: %w", role.Tag, err)
+		}
+		e.configuredWaiters = append(e.configuredWaiters, session)
+		if err := executeLockSQL(
+			waitCtx,
+			session.executor,
+			role.SetupSQL,
+		); err != nil {
+			return fmt.Errorf("waiter %s setup: %w", role.Tag, err)
+		}
+		e.waiterWG.Add(1)
+		go func(session *lockWaiterSession) {
+			defer e.waiterWG.Done()
+			err := executeLockSQL(
+				waitCtx,
+				session.executor,
+				session.role.WaitSQL,
+			)
+			if err != nil {
+				err = fmt.Errorf(
+					"waiter %s wait: %w",
+					session.role.Tag,
+					err,
+				)
+			}
+			e.setWaiterError(err)
+		}(session)
+	}
+	return nil
+}
+
+func (e *LockEngine) rampConfiguredWaiters(
+	ctx context.Context,
+	rt *Runtime,
+) error {
+	if err := e.startConfiguredWaiters(ctx, rt); err != nil {
+		return err
+	}
+	return e.captureExpectedEvidence(ctx, rt)
 }
 
 func (e *LockEngine) rampRowChain(ctx context.Context, rt *Runtime) error {
@@ -327,6 +451,13 @@ func (e *LockEngine) Verify(ctx context.Context, rt *Runtime) (Result, error) {
 	return verifyLock(e.definition, evidence), nil
 }
 
+func (e *LockEngine) RuntimeEvidence() []Evidence {
+	e.mu.Lock()
+	evidence := append([]LockEvidence(nil), e.evidence...)
+	e.mu.Unlock()
+	return verifyLock(e.definition, evidence).Evidence
+}
+
 func (e *LockEngine) verifyDeadlock(ctx context.Context, rt *Runtime) Result {
 	deadline := time.NewTimer(2 * time.Second)
 	defer deadline.Stop()
@@ -355,6 +486,15 @@ func (e *LockEngine) Stop(_ context.Context, _ *Runtime) error {
 	}
 	e.waiterWG.Wait()
 	var errs []error
+	for index := len(e.configuredWaiters) - 1; index >= 0; index-- {
+		session := e.configuredWaiters[index]
+		if session.tx != nil {
+			errs = append(errs, rollbackLock(session.tx))
+		}
+		if session.conn != nil {
+			errs = append(errs, session.conn.Close())
+		}
+	}
 	for index := len(e.chainTx) - 1; index >= 0; index-- {
 		errs = append(errs, rollbackLock(e.chainTx[index]))
 	}
@@ -392,12 +532,12 @@ func (e *LockEngine) Restore(ctx context.Context, rt *Runtime) error {
 	if rt == nil || rt.Database == nil {
 		return fmt.Errorf("lock runtime database is unavailable")
 	}
-	predicate, arguments, err := taggedSessionPredicate(rt.RunID, "a")
+	predicate, arguments, err := TaggedSessionPredicate(rt.RunID)
 	if err != nil {
 		return err
 	}
 	var sessions, locks int
-	if err := rt.Database.Scan(ctx, "SELECT count(*) FROM pg_stat_activity a WHERE "+predicate, arguments, &sessions); err != nil {
+	if err := rt.Database.Scan(ctx, "SELECT count(*) FROM pg_stat_activity WHERE "+predicate, arguments, &sessions); err != nil {
 		return err
 	}
 	if err := rt.Database.Scan(ctx, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE "+predicate, arguments, &locks); err != nil {
@@ -415,7 +555,7 @@ func (e *LockEngine) setWaiterError(err error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.waiterErr = err
+	e.waiterErr = errors.Join(e.waiterErr, err)
 }
 
 func (e *LockEngine) setHolderError(err error) {
@@ -446,13 +586,29 @@ func (e *LockEngine) captureEvidence(ctx context.Context, rt *Runtime) error {
 // Verify intentionally consumes this retained direct evidence later because
 // the runner has already cancelled workloadCtx then.
 func (e *LockEngine) captureExpectedEvidence(ctx context.Context, rt *Runtime) error {
-	deadline := time.NewTimer(500 * time.Millisecond)
+	timeout := 500 * time.Millisecond
+	if len(e.definition.Waiters) > 0 {
+		timeout = configuredLockEvidenceTimeout(rt)
+	}
+	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
+		if len(e.definition.Waiters) > 0 {
+			e.mu.Lock()
+			waiterErr := e.waiterErr
+			e.mu.Unlock()
+			if waiterErr != nil {
+				return fmt.Errorf(
+					"configured lock waiter failed: %w",
+					waiterErr,
+				)
+			}
+		}
 		e.mu.Lock()
 		evidence := append([]LockEvidence(nil), e.evidence...)
 		e.mu.Unlock()
-		if verifyLock(e.definition, evidence).Outcome == OutcomeSuccess {
+		result := verifyLock(e.definition, evidence)
+		if result.Outcome == OutcomeSuccess {
 			return nil
 		}
 		observer := e.observe
@@ -467,7 +623,8 @@ func (e *LockEngine) captureExpectedEvidence(ctx context.Context, rt *Runtime) e
 		e.evidence = appendExpectedLockEvidence(e.definition, e.evidence, observed)
 		evidence = append([]LockEvidence(nil), e.evidence...)
 		e.mu.Unlock()
-		if verifyLock(e.definition, evidence).Outcome == OutcomeSuccess {
+		result = verifyLock(e.definition, evidence)
+		if result.Outcome == OutcomeSuccess {
 			return nil
 		}
 		select {
@@ -478,6 +635,17 @@ func (e *LockEngine) captureExpectedEvidence(ctx context.Context, rt *Runtime) e
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+}
+
+func configuredLockEvidenceTimeout(rt *Runtime) time.Duration {
+	const maximum = 5 * time.Second
+	if rt != nil {
+		configured := rt.Config.Safety.QueryTimeout
+		if configured > 0 && configured < maximum {
+			return configured
+		}
+	}
+	return maximum
 }
 
 func appendLockEvidence(existing, observed []LockEvidence) []LockEvidence {
@@ -508,9 +676,43 @@ func appendExpectedLockEvidence(
 }
 
 func isExpectedLockEvidence(definition LockDefinition, item LockEvidence) bool {
-	if item.Granted || item.Object != definition.Object ||
-		!lockModeMatches(item.HolderMode, definition.HolderMode) ||
+	if item.Granted || item.Object != definition.Object {
+		return false
+	}
+	if len(definition.Waiters) > 0 && definition.Code == 503 {
+		if item.LockType != "relation" {
+			return false
+		}
+		for _, waiter := range definition.Waiters {
+			if lockRoleMatches(item.WaiterTag, waiter.Tag) {
+				return true
+			}
+		}
+		return false
+	}
+	if !lockModeMatches(item.HolderMode, definition.HolderMode) ||
 		!lockModeMatches(item.WaiterMode, definition.WaiterMode) {
+		return false
+	}
+	if len(definition.Waiters) > 0 {
+		if definition.ExpectedKind == "row_chain" {
+			if item.LockType != "transactionid" {
+				return false
+			}
+			for _, edge := range definition.ExpectedEdges {
+				if lockRoleMatches(item.BlockerTag, edge.BlockerTag) &&
+					lockRoleMatches(item.WaiterTag, edge.WaiterTag) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, waiter := range definition.Waiters {
+			if lockRoleMatches(item.BlockerTag, waiter.BlockerTag) &&
+				lockRoleMatches(item.WaiterTag, waiter.Tag) {
+				return true
+			}
+		}
 		return false
 	}
 	if definition.ExpectedKind != "row_chain" {
@@ -557,12 +759,38 @@ func observeLockEvidence(ctx context.Context, rt *Runtime, definition LockDefini
 		return nil, err
 	}
 	defer rows.Close()
+	return scanLockEvidenceRows(rows, definition)
+}
+
+func scanLockEvidenceRows(rows *sql.Rows, definition LockDefinition) ([]LockEvidence, error) {
 	var evidence []LockEvidence
 	for rows.Next() {
 		var waitAgeSeconds float64
-		var item LockEvidence
-		if err := rows.Scan(&item.Node, &item.Object, &item.LockType, &item.HolderMode, &item.WaiterMode, &item.Granted, &item.BlockerTag, &item.WaiterTag, &waitAgeSeconds); err != nil {
+		var node, object, lockType, holderMode, waiterMode sql.NullString
+		var blockerTag, waiterTag sql.NullString
+		var granted bool
+		if err := rows.Scan(
+			&node,
+			&object,
+			&lockType,
+			&holderMode,
+			&waiterMode,
+			&granted,
+			&blockerTag,
+			&waiterTag,
+			&waitAgeSeconds,
+		); err != nil {
 			return nil, err
+		}
+		item := LockEvidence{
+			Node:       node.String,
+			Object:     object.String,
+			LockType:   lockType.String,
+			HolderMode: holderMode.String,
+			WaiterMode: waiterMode.String,
+			Granted:    granted,
+			BlockerTag: blockerTag.String,
+			WaiterTag:  waiterTag.String,
 		}
 		if definition.ExpectedKind == "row_chain" && item.LockType == "transactionid" {
 			item.Object = definition.Object
@@ -590,6 +818,9 @@ func lockEvidenceQuery(distributed bool) string {
 }
 
 func verifyLock(definition LockDefinition, evidence []LockEvidence) Result {
+	if len(definition.Waiters) > 0 {
+		return verifyConfiguredLock(definition, evidence)
+	}
 	if definition.ExpectedKind == "row_chain" {
 		return verifyRowChain(definition, evidence)
 	}
@@ -609,6 +840,140 @@ func verifyLock(definition LockDefinition, evidence []LockEvidence) Result {
 	result.Message = "required direct lock waiter evidence was not observed"
 	result.Evidence = []Evidence{{Metric: "lock_waiter", Target: 1, Actual: 0, Available: false}}
 	return result
+}
+
+func verifyConfiguredLock(
+	definition LockDefinition,
+	evidence []LockEvidence,
+) Result {
+	result := Result{
+		ScenarioCode: definition.Code,
+		Scenario:     definition.Name,
+		Outcome:      OutcomeFailed,
+	}
+	targetWaiters := len(definition.Waiters)
+	matchedWaiters := make(map[string]bool, targetWaiters)
+	matchedEdges := make(map[string]bool, len(definition.ExpectedEdges))
+	actualDepth := 0
+	for _, item := range evidence {
+		if item.Granted || item.Object != definition.Object {
+			continue
+		}
+		if definition.Code == 503 {
+			if item.LockType != "relation" {
+				continue
+			}
+			for _, waiter := range definition.Waiters {
+				if lockRoleMatches(item.WaiterTag, waiter.Tag) {
+					matchedWaiters[waiter.Tag] = true
+				}
+			}
+			continue
+		}
+		if !lockModeMatches(item.HolderMode, definition.HolderMode) ||
+			!lockModeMatches(item.WaiterMode, definition.WaiterMode) {
+			continue
+		}
+		if definition.ExpectedKind == "row_chain" {
+			if item.LockType != "transactionid" {
+				continue
+			}
+			for _, edge := range definition.ExpectedEdges {
+				if !lockRoleMatches(item.BlockerTag, edge.BlockerTag) ||
+					!lockRoleMatches(item.WaiterTag, edge.WaiterTag) {
+					continue
+				}
+				key := edge.BlockerTag + "->" + edge.WaiterTag
+				matchedEdges[key] = true
+				matchedWaiters[edge.WaiterTag] = true
+				if edge.Depth > actualDepth {
+					actualDepth = edge.Depth
+				}
+			}
+			continue
+		}
+		for _, waiter := range definition.Waiters {
+			if lockRoleMatches(item.BlockerTag, waiter.BlockerTag) &&
+				lockRoleMatches(item.WaiterTag, waiter.Tag) {
+				matchedWaiters[waiter.Tag] = true
+			}
+		}
+	}
+
+	actualWaiters := len(matchedWaiters)
+	actualSessions := 1 + actualWaiters
+	result.Evidence = []Evidence{
+		{
+			Metric:    "lock_sessions",
+			Target:    float64(definition.RequestedSessions),
+			Actual:    float64(actualSessions),
+			Available: true,
+		},
+		{
+			Metric:    "lock_waiters",
+			Target:    float64(targetWaiters),
+			Actual:    float64(actualWaiters),
+			Available: true,
+		},
+	}
+	if definition.ExpectedKind == "row_chain" {
+		result.Evidence = append(result.Evidence,
+			Evidence{
+				Metric:    "row_lock_chain_edges",
+				Target:    float64(len(definition.ExpectedEdges)),
+				Actual:    float64(len(matchedEdges)),
+				Available: true,
+			},
+			Evidence{
+				Metric:    "chain_depth",
+				Target:    float64(definition.RequestedChainDepth),
+				Actual:    float64(actualDepth),
+				Available: true,
+				Details: map[string]any{
+					"branch_lengths": append(
+						[]int(nil), definition.BranchLengths...,
+					),
+				},
+			},
+		)
+		if len(matchedEdges) == len(definition.ExpectedEdges) &&
+			actualWaiters == targetWaiters &&
+			actualDepth == definition.RequestedChainDepth {
+			result.Outcome = OutcomeSuccess
+			result.Message = "configured row wait topology observed"
+			return result
+		}
+		result.Message = "configured row wait topology was not fully observed"
+		return result
+	}
+	if actualWaiters == targetWaiters {
+		result.Outcome = OutcomeSuccess
+		result.Message = "configured lock waiters observed"
+		return result
+	}
+	result.Message = "configured lock waiters were not fully observed"
+	return result
+}
+
+func lockRoleMatches(applicationName, role string) bool {
+	if applicationName == role ||
+		strings.HasSuffix(applicationName, "/"+role) {
+		return true
+	}
+	separator := strings.LastIndexByte(applicationName, '/')
+	if separator < 0 {
+		return false
+	}
+	prefix := applicationName[:separator+1]
+	maxRoleBytes := applicationNameMaxBytes - len(prefix)
+	if maxRoleBytes <= len(applicationCompressedTokenMark) {
+		return false
+	}
+	roleToken, err := applicationToken("worker id", role, maxRoleBytes)
+	if err != nil {
+		return false
+	}
+	return applicationName == prefix+roleToken
 }
 
 func verifyRowChain(definition LockDefinition, evidence []LockEvidence) Result {
@@ -642,13 +1007,7 @@ func lockModeMatches(observed, expected string) bool {
 		value = strings.ToLower(strings.ReplaceAll(value, " ", ""))
 		return strings.TrimSuffix(value, "lock")
 	}
-	observed = normalize(observed)
-	for _, candidate := range strings.Split(expected, "|") {
-		if observed == normalize(candidate) {
-			return true
-		}
-	}
-	return false
+	return normalize(observed) == normalize(expected)
 }
 
 func verifyDeadlock(definition LockDefinition, evidence []LockEvidence, err error) Result {

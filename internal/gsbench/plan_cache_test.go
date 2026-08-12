@@ -2,7 +2,9 @@ package gsbench
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -27,15 +29,105 @@ func (s *fakeWorkloadPlanStore) Explain(_ context.Context, sqlText string) (stri
 
 func (s *fakeWorkloadPlanStore) Cache(
 	_ context.Context,
-	scenario, signature, sqlText, planText string,
+	scenarioCode ScenarioCode,
+	signature, sqlText, planText string,
 ) error {
 	if s.cacheErr != nil {
 		return s.cacheErr
 	}
 	s.cached = append(s.cached, cachedWorkloadPlan{
-		Scenario: scenario, Signature: signature, SQLText: sqlText, PlanText: planText,
+		ScenarioCode: scenarioCode,
+		Signature:    signature,
+		SQLText:      sqlText,
+		PlanText:     planText,
 	})
 	return nil
+}
+
+type recordingWorkloadPlanCacheTransaction struct {
+	queries    []string
+	args       [][]any
+	committed  bool
+	rolledBack bool
+}
+
+func (t *recordingWorkloadPlanCacheTransaction) ExecContext(
+	_ context.Context,
+	query string,
+	args ...any,
+) (sql.Result, error) {
+	t.queries = append(t.queries, query)
+	t.args = append(t.args, append([]any(nil), args...))
+	return nil, nil
+}
+
+func (t *recordingWorkloadPlanCacheTransaction) Commit() error {
+	t.committed = true
+	return nil
+}
+
+func (t *recordingWorkloadPlanCacheTransaction) Rollback() error {
+	t.rolledBack = true
+	return nil
+}
+
+type recordingWorkloadPlanCacheBeginner struct {
+	tx *recordingWorkloadPlanCacheTransaction
+}
+
+func (b recordingWorkloadPlanCacheBeginner) BeginDatasetTransaction(
+	context.Context,
+) (datasetSQLTransaction, error) {
+	return b.tx, nil
+}
+
+func TestReplaceCachedWorkloadPlanUsesScenarioCodeSchemaContract(t *testing.T) {
+	mutation, err := planCacheMutationFor("Bench", ScenarioCode(601))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &recordingWorkloadPlanCacheTransaction{}
+	if err := replaceCachedWorkloadPlan(
+		context.Background(),
+		recordingWorkloadPlanCacheBeginner{tx: tx},
+		mutation,
+		"signature-1",
+		"SELECT 1",
+		"Result  (cost=0.00..1.00 rows=1 width=4)",
+	); err != nil {
+		t.Fatal(err)
+	}
+	wantQueries := []string{
+		`DELETE FROM "Bench".meta_plan_cache WHERE signature=$1 AND scenario_code=$2`,
+		`INSERT INTO "Bench".meta_plan_cache(signature,scenario_code,sql_text,plan_text) VALUES($1,$2,$3,$4)`,
+	}
+	if !reflect.DeepEqual(tx.queries, wantQueries) {
+		t.Fatalf("cache queries=%q want=%q", tx.queries, wantQueries)
+	}
+	if len(tx.args) != 2 {
+		t.Fatalf("cache args=%v", tx.args)
+	}
+	for index, args := range tx.args {
+		if len(args) < 2 {
+			t.Fatalf("cache call %d args=%v", index+1, args)
+		}
+		code, ok := args[1].(int)
+		if !ok || code != 601 {
+			t.Fatalf(
+				"cache call %d scenario argument=%#v (%T), want int(601)",
+				index+1,
+				args[1],
+				args[1],
+			)
+		}
+	}
+	if !tx.committed || tx.rolledBack {
+		t.Fatalf(
+			"cache transaction committed=%v rolled_back=%v",
+			tx.committed,
+			tx.rolledBack,
+		)
+	}
 }
 
 func TestEnsureWorkloadPlansCachesEachUniqueSQLShape(t *testing.T) {
@@ -46,7 +138,7 @@ func TestEnsureWorkloadPlansCachesEachUniqueSQLShape(t *testing.T) {
 		second: "Index Scan  (cost=0.00..1.00 rows=1 width=8)",
 	}}
 	if err := ensureWorkloadPlans(
-		context.Background(), store, "tp_cpu", []string{first, first, second},
+		context.Background(), store, ScenarioCode(101), []string{first, first, second},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -55,9 +147,29 @@ func TestEnsureWorkloadPlansCachesEachUniqueSQLShape(t *testing.T) {
 	}
 	for _, cached := range store.cached {
 		if cached.Signature != sqlshape.Signature(cached.SQLText) ||
-			cached.Scenario != "tp_cpu" {
+			cached.ScenarioCode != 101 {
 			t.Fatalf("cached=%+v", cached)
 		}
+	}
+}
+
+func TestInspectWorkloadPlansExplainsWithoutCaching(t *testing.T) {
+	first := "SELECT * FROM gsbench.accounts WHERE id=42"
+	second := "SELECT * FROM gsbench.accounts WHERE id=43"
+	store := &fakeWorkloadPlanStore{plans: map[string]string{
+		first:  "Index Scan  (cost=0.00..1.00 rows=1 width=8)",
+		second: "Seq Scan  (cost=0.00..2.00 rows=1 width=8)",
+	}}
+	if err := inspectWorkloadPlans(
+		context.Background(), store, ScenarioCode(101), []string{first, first, second},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(store.explained, []string{first, second}) {
+		t.Fatalf("explained=%v", store.explained)
+	}
+	if len(store.cached) != 0 {
+		t.Fatalf("inspection mutated plan cache: %+v", store.cached)
 	}
 }
 
@@ -68,7 +180,7 @@ func TestEnsureWorkloadPlansRejectsEmptyOrUnparseablePlan(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := &fakeWorkloadPlanStore{plans: map[string]string{"SELECT 1": plan}}
 			err := ensureWorkloadPlans(
-				context.Background(), store, "connection_pool", []string{"SELECT 1"},
+				context.Background(), store, ScenarioCode(403), []string{"SELECT 1"},
 			)
 			if err == nil || !strings.Contains(err.Error(), "empty or unparseable plan") {
 				t.Fatalf("err=%v", err)
@@ -88,7 +200,7 @@ func TestEnsureWorkloadPlansRejectsBindMarkersBeforeExplain(t *testing.T) {
 	} {
 		store := &fakeWorkloadPlanStore{}
 		err := ensureWorkloadPlans(
-			context.Background(), store, "tp_cpu", []string{sqlText},
+			context.Background(), store, ScenarioCode(101), []string{sqlText},
 		)
 		if err == nil || !strings.Contains(err.Error(), "bind marker") {
 			t.Fatalf("sql=%s err=%v", sqlText, err)
@@ -102,7 +214,7 @@ func TestEnsureWorkloadPlansRejectsBindMarkersBeforeExplain(t *testing.T) {
 func TestEnsureWorkloadPlansPropagatesExplainAndCacheFailures(t *testing.T) {
 	explainStore := &fakeWorkloadPlanStore{explainErr: errors.New("explain denied")}
 	if err := ensureWorkloadPlans(
-		context.Background(), explainStore, "tp_cpu", []string{"SELECT 1"},
+		context.Background(), explainStore, ScenarioCode(101), []string{"SELECT 1"},
 	); err == nil || !strings.Contains(err.Error(), "explain denied") {
 		t.Fatalf("explain err=%v", err)
 	}
@@ -112,7 +224,7 @@ func TestEnsureWorkloadPlansPropagatesExplainAndCacheFailures(t *testing.T) {
 		cacheErr: errors.New("cache denied"),
 	}
 	if err := ensureWorkloadPlans(
-		context.Background(), cacheStore, "tp_cpu", []string{"SELECT 1"},
+		context.Background(), cacheStore, ScenarioCode(101), []string{"SELECT 1"},
 	); err == nil || !strings.Contains(err.Error(), "cache denied") {
 		t.Fatalf("cache err=%v", err)
 	}
@@ -125,7 +237,9 @@ func TestScenarioWorkloadStatementsCoverEveryRegisteredScenario(t *testing.T) {
 	}}
 	// These are the catalog entries backed by workload SQL in this stage. Later
 	// scenario-family tasks extend this list as they add their factories.
-	for _, code := range []ScenarioCode{101, 102, 103, 401, 402, 801} {
+	for _, code := range []ScenarioCode{
+		101, 102, 103, 401, 402, 501, 502, 503, 801,
+	} {
 		definition := DefaultScenarioCatalog().MustCode(code)
 		t.Run(definition.Name, func(t *testing.T) {
 			sqls, err := ScenarioWorkloadStatements(runtime, definition.Name)
@@ -139,110 +253,17 @@ func TestScenarioWorkloadStatementsCoverEveryRegisteredScenario(t *testing.T) {
 				if workloadBindMarkerRE.MatchString(sqlText) {
 					t.Fatalf("workload SQL contains bind marker: %s", sqlText)
 				}
-			}
-		})
-	}
-}
-
-func TestScenarioWorkloadStatementsUseLiteralPlansForRegisteredResourceScenarios(t *testing.T) {
-	runtime := &Runtime{Config: BenchConfig{
-		Data:   DataConfig{Schema: "gsbench"},
-		Safety: SafetyConfig{MaxWorkers: 640},
-	}}
-	for _, code := range []ScenarioCode{
-		201, 202, 203, 204, 205, 207, 208,
-		301, 302, 303, 304, 321, 322, 331, 332, 333, 403, 404,
-	} {
-		definition := DefaultScenarioCatalog().MustCode(code)
-		t.Run(definition.Name, func(t *testing.T) {
-			sqls, err := ScenarioWorkloadStatements(runtime, definition.Name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(sqls) == 0 {
-				t.Fatal("resource scenario has no declared plannable workload SQL")
-			}
-			for _, sqlText := range sqls {
-				if workloadBindMarkerRE.MatchString(sqlText) {
-					t.Fatalf("resource plan SQL contains bind marker: %s", sqlText)
+				if code >= 501 && code <= 503 {
+					upper := strings.ToUpper(strings.TrimSpace(sqlText))
+					if strings.HasPrefix(upper, "LOCK ") ||
+						strings.HasPrefix(upper, "ALTER ") {
+						t.Fatalf(
+							"non-explainable lock preflight SQL: %s",
+							sqlText,
+						)
+					}
 				}
 			}
 		})
-	}
-}
-
-func TestPlanCacheMutationUsesFormalScenarioCodeContract(t *testing.T) {
-	mutation, err := planCacheMutationFor("Bench", "memory_workmem_sort")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mutation.deleteSQL != `DELETE FROM "Bench".meta_plan_cache WHERE signature=$1 AND scenario_code=$2` {
-		t.Fatalf("delete SQL=%q", mutation.deleteSQL)
-	}
-	if mutation.insertSQL != `INSERT INTO "Bench".meta_plan_cache(signature,scenario_code,sql_text,plan_text) VALUES($1,$2,$3,$4)` {
-		t.Fatalf("insert SQL=%q", mutation.insertSQL)
-	}
-	if mutation.scenarioCode != 201 {
-		t.Fatalf("scenario code=%d want=201", mutation.scenarioCode)
-	}
-}
-
-func TestPlanCacheMutationRejectsUnknownScenario(t *testing.T) {
-	if _, err := planCacheMutationFor("gsbench", "not_a_scenario"); err == nil ||
-		!strings.Contains(err.Error(), `unknown scenario "not_a_scenario"`) {
-		t.Fatalf("err=%v", err)
-	}
-}
-
-func TestReplaceCachedWorkloadPlanRollsBackWhenInsertFails(t *testing.T) {
-	tx := &fakeDatasetTransaction{failCall: 2}
-	mutation, err := planCacheMutationFor("gsbench", "memory_workmem_sort")
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = replaceCachedWorkloadPlan(
-		context.Background(),
-		fakeDatasetTransactionBeginner{tx: tx},
-		mutation,
-		"signature",
-		"SELECT 1",
-		"Result (cost=0.00..1.00 rows=1 width=4)",
-	)
-	if err == nil || !strings.Contains(err.Error(), "insert plan") {
-		t.Fatalf("err=%v", err)
-	}
-	if tx.committed || !tx.rolledBack {
-		t.Fatalf(
-			"transaction committed=%v rolled_back=%v",
-			tx.committed,
-			tx.rolledBack,
-		)
-	}
-}
-
-func TestReplaceCachedWorkloadPlanCommitsDeleteAndInsertTogether(t *testing.T) {
-	tx := &fakeDatasetTransaction{}
-	mutation, err := planCacheMutationFor("gsbench", "memory_workmem_sort")
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = replaceCachedWorkloadPlan(
-		context.Background(),
-		fakeDatasetTransactionBeginner{tx: tx},
-		mutation,
-		"signature",
-		"SELECT 1",
-		"Result (cost=0.00..1.00 rows=1 width=4)",
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !tx.committed || tx.rolledBack || len(tx.queries) != 2 {
-		t.Fatalf(
-			"transaction committed=%v rolled_back=%v queries=%v",
-			tx.committed,
-			tx.rolledBack,
-			tx.queries,
-		)
 	}
 }

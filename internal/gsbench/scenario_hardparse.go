@@ -7,27 +7,18 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
-)
-
-const (
-	hardParseFreshSessionLimit       = 64
-	hardParseRetainedVisibilityWait  = 500 * time.Millisecond
-	hardParseRetainedVisibilityProbe = 50 * time.Millisecond
 )
 
 type HardParseScenario struct {
-	code          ScenarioCode
-	name          string
-	observer      HardParseObserver
-	before        HardParseSample
-	after         HardParseSample
-	control       HardParseDelta
-	workload      *sqlWorkload
-	sequence      atomic.Int64
-	prepared      sync.Map
-	freshMu       sync.Mutex
-	freshSessions []*TaggedConn
+	code     ScenarioCode
+	name     string
+	observer HardParseObserver
+	before   HardParseSample
+	after    HardParseSample
+	control  HardParseDelta
+	workload *sqlWorkload
+	sequence atomic.Int64
+	prepared sync.Map
 }
 
 type HardParseProtocol struct {
@@ -172,23 +163,7 @@ func (s *HardParseScenario) Hold(ctx context.Context, rt *Runtime) error {
 }
 
 func (s *HardParseScenario) Verify(ctx context.Context, rt *Runtime) (Result, error) {
-	var (
-		after HardParseSample
-		err   error
-	)
-	if s.code == 624 {
-		after, err = waitForHardParseVisibility(
-			ctx,
-			rt,
-			s.observer,
-			s.name,
-			s.before,
-			hardParseRetainedVisibilityWait,
-			hardParseRetainedVisibilityProbe,
-		)
-	} else {
-		after, err = s.observer.Sample(ctx, rt, s.name)
-	}
+	after, err := s.observer.Sample(ctx, rt, s.name)
 	if err != nil {
 		return Result{}, err
 	}
@@ -204,15 +179,18 @@ func (s *HardParseScenario) Verify(ctx context.Context, rt *Runtime) (Result, er
 	return result, nil
 }
 
+func (s *HardParseScenario) ExecutionSnapshot() WorkerSnapshot {
+	if s.workload == nil {
+		return WorkerSnapshot{}
+	}
+	return s.workload.Snapshot()
+}
+
 func (s *HardParseScenario) Stop(ctx context.Context, _ *Runtime) error {
-	var firstErr error
-	if s.workload != nil {
-		firstErr = s.workload.Stop(ctx)
+	if s.workload == nil {
+		return nil
 	}
-	if err := s.closeFreshSessions(ctx); firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+	return s.workload.Stop(ctx)
 }
 
 func (s *HardParseScenario) Restore(context.Context, *Runtime) error { return nil }
@@ -283,39 +261,31 @@ func (s *HardParseScenario) runFreshSessions(ctx context.Context, rt *Runtime) e
 	if limit < 1 {
 		limit = 1
 	}
-	if limit > hardParseFreshSessionLimit {
-		limit = hardParseFreshSessionLimit
-	}
-	if rt.Config.Safety.MaxWorkers > 0 && limit > rt.Config.Safety.MaxWorkers {
-		limit = rt.Config.Safety.MaxWorkers
-	}
-	protocol, err := HardParseProtocolFor(s.code, rt.Config.Data.Schema, s.name)
-	if err != nil {
-		return err
-	}
 	for index := 0; index < limit; index++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		conn, err := rt.Database.OpenTagged(
-			ctx,
-			rt.RunID,
-			s.name,
-			fmt.Sprintf("fresh-%d", index),
-		)
+		conn, err := rt.Database.OpenTagged(ctx, rt.RunID, s.name, fmt.Sprintf("fresh-%d", index))
 		if err != nil {
 			return err
 		}
-		s.retainFreshSession(conn)
-		if _, err := conn.Conn.ExecContext(ctx, protocol.PrepareSQL); err != nil {
-			return err
+		protocol, queryErr := HardParseProtocolFor(s.code, rt.Config.Data.Schema, s.name)
+		if queryErr == nil {
+			_, queryErr = conn.Conn.ExecContext(ctx, protocol.PrepareSQL)
 		}
-		rows, err := conn.Conn.QueryContext(ctx, protocol.ExecuteSQL)
-		if err != nil {
-			return err
+		if queryErr == nil {
+			rows, err := conn.Conn.QueryContext(ctx, protocol.ExecuteSQL)
+			if err == nil {
+				queryErr = consumeRows(rows)
+				_ = rows.Close()
+			} else {
+				queryErr = err
+			}
 		}
-		queryErr := consumeRows(rows)
-		closeErr := rows.Close()
+		if queryErr == nil {
+			_, queryErr = conn.Conn.ExecContext(ctx, protocol.CleanupSQL)
+		}
+		closeErr := conn.Close()
 		if queryErr != nil {
 			return queryErr
 		}
@@ -324,36 +294,6 @@ func (s *HardParseScenario) runFreshSessions(ctx context.Context, rt *Runtime) e
 		}
 	}
 	return nil
-}
-
-func (s *HardParseScenario) retainFreshSession(conn *TaggedConn) {
-	if conn == nil {
-		return
-	}
-	s.freshMu.Lock()
-	s.freshSessions = append(s.freshSessions, conn)
-	s.freshMu.Unlock()
-}
-
-func (s *HardParseScenario) closeFreshSessions(ctx context.Context) error {
-	s.freshMu.Lock()
-	sessions := s.freshSessions
-	s.freshSessions = nil
-	s.freshMu.Unlock()
-
-	var firstErr error
-	for _, conn := range sessions {
-		if conn == nil {
-			continue
-		}
-		if err := conn.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if firstErr == nil && ctx != nil {
-		firstErr = ctx.Err()
-	}
-	return firstErr
 }
 
 func (s *HardParseScenario) runPreparedControl(ctx context.Context, rt *Runtime) error {

@@ -12,15 +12,15 @@ import (
 var workloadBindMarkerRE = regexp.MustCompile(`\$\d+|\?|(^|[^:]):[A-Za-z_][A-Za-z0-9_]*`)
 
 type cachedWorkloadPlan struct {
-	Scenario  string
-	Signature string
-	SQLText   string
-	PlanText  string
+	ScenarioCode ScenarioCode
+	Signature    string
+	SQLText      string
+	PlanText     string
 }
 
 type workloadPlanStore interface {
 	Explain(context.Context, string) (string, error)
-	Cache(context.Context, string, string, string, string) error
+	Cache(context.Context, ScenarioCode, string, string, string) error
 }
 
 type databaseWorkloadPlanStore struct {
@@ -33,7 +33,10 @@ type planCacheMutation struct {
 	scenarioCode ScenarioCode
 }
 
-func planCacheMutationFor(schema, scenario string) (planCacheMutation, error) {
+func planCacheMutationFor(
+	schema string,
+	scenarioCode ScenarioCode,
+) (planCacheMutation, error) {
 	quotedSchema, ok := quoteDatasetSchema(schema)
 	if !ok {
 		return planCacheMutation{}, fmt.Errorf(
@@ -41,8 +44,7 @@ func planCacheMutationFor(schema, scenario string) (planCacheMutation, error) {
 			schema,
 		)
 	}
-	definition, err := DefaultScenarioCatalog().Resolve(scenario)
-	if err != nil {
+	if _, err := DefaultScenarioCatalog().LookupCode(scenarioCode); err != nil {
 		return planCacheMutation{}, err
 	}
 	table := quotedSchema + ".meta_plan_cache"
@@ -51,7 +53,7 @@ func planCacheMutationFor(schema, scenario string) (planCacheMutation, error) {
 			" WHERE signature=$1 AND scenario_code=$2",
 		insertSQL: "INSERT INTO " + table +
 			"(signature,scenario_code,sql_text,plan_text) VALUES($1,$2,$3,$4)",
-		scenarioCode: definition.Code,
+		scenarioCode: scenarioCode,
 	}, nil
 }
 
@@ -61,10 +63,13 @@ func (s databaseWorkloadPlanStore) Explain(ctx context.Context, sqlText string) 
 
 func (s databaseWorkloadPlanStore) Cache(
 	ctx context.Context,
-	scenario, signature, sqlText, planText string,
+	scenarioCode ScenarioCode,
+	signature, sqlText, planText string,
 ) error {
-	schema := s.runtime.Config.Data.Schema
-	mutation, err := planCacheMutationFor(schema, scenario)
+	mutation, err := planCacheMutationFor(
+		s.runtime.Config.Data.Schema,
+		scenarioCode,
+	)
 	if err != nil {
 		return err
 	}
@@ -119,8 +124,68 @@ func replaceCachedWorkloadPlan(
 	return nil
 }
 
-// EnsureWorkloadPlans proves every workload statement is literal, explainable,
-// and durably cached before a scenario starts executing it.
+// InspectWorkloadPlans checks that every workload statement is literal and
+// explainable without mutating the gsbench plan cache or database metadata.
+func InspectWorkloadPlans(
+	ctx context.Context,
+	runtime *Runtime,
+	scenario string,
+	sqls []string,
+) error {
+	if runtime == nil || runtime.Database == nil {
+		return fmt.Errorf("scenario %s plan inspection database is unavailable", scenario)
+	}
+	catalog := runtime.Catalog
+	if catalog == nil {
+		catalog = DefaultScenarioCatalog()
+	}
+	definition, err := catalog.Resolve(scenario)
+	if err != nil {
+		return fmt.Errorf("resolve plan-inspection scenario %q: %w", scenario, err)
+	}
+	return inspectWorkloadPlans(
+		ctx,
+		databaseWorkloadPlanStore{runtime: runtime},
+		definition.Code,
+		sqls,
+	)
+}
+
+func inspectWorkloadPlans(
+	ctx context.Context,
+	store workloadPlanStore,
+	scenarioCode ScenarioCode,
+	sqls []string,
+) error {
+	for _, sqlText := range uniqueSQLTexts(sqls) {
+		if workloadBindMarkerRE.MatchString(sqlText) {
+			return fmt.Errorf(
+				"scenario %03d workload SQL contains bind marker: %s",
+				scenarioCode,
+				sqlText,
+			)
+		}
+		planText, err := store.Explain(ctx, sqlText)
+		if err != nil {
+			return fmt.Errorf(
+				"scenario %03d explain workload: %w",
+				scenarioCode,
+				err,
+			)
+		}
+		if !looksLikeWorkloadPlan(planText) {
+			return fmt.Errorf(
+				"scenario %03d returned empty or unparseable plan",
+				scenarioCode,
+			)
+		}
+	}
+	return nil
+}
+
+// EnsureWorkloadPlans is retained for compatibility with explicit callers
+// that intentionally persist plan snapshots. Scenario preflight uses the
+// read-only InspectWorkloadPlans path.
 func EnsureWorkloadPlans(
 	ctx context.Context,
 	runtime *Runtime,
@@ -130,10 +195,18 @@ func EnsureWorkloadPlans(
 	if runtime == nil || runtime.Database == nil {
 		return fmt.Errorf("scenario %s plan preflight database is unavailable", scenario)
 	}
+	catalog := runtime.Catalog
+	if catalog == nil {
+		catalog = DefaultScenarioCatalog()
+	}
+	definition, err := catalog.Resolve(scenario)
+	if err != nil {
+		return fmt.Errorf("resolve plan-cache scenario %q: %w", scenario, err)
+	}
 	return ensureWorkloadPlans(
 		ctx,
 		databaseWorkloadPlanStore{runtime: runtime},
-		scenario,
+		definition.Code,
 		sqls,
 	)
 }
@@ -141,23 +214,44 @@ func EnsureWorkloadPlans(
 func ensureWorkloadPlans(
 	ctx context.Context,
 	store workloadPlanStore,
-	scenario string,
+	scenarioCode ScenarioCode,
 	sqls []string,
 ) error {
 	for _, sqlText := range uniqueSQLTexts(sqls) {
 		if workloadBindMarkerRE.MatchString(sqlText) {
-			return fmt.Errorf("scenario %s workload SQL contains bind marker: %s", scenario, sqlText)
+			return fmt.Errorf(
+				"scenario %03d workload SQL contains bind marker: %s",
+				scenarioCode,
+				sqlText,
+			)
 		}
 		planText, err := store.Explain(ctx, sqlText)
 		if err != nil {
-			return fmt.Errorf("scenario %s explain workload: %w", scenario, err)
+			return fmt.Errorf(
+				"scenario %03d explain workload: %w",
+				scenarioCode,
+				err,
+			)
 		}
 		if !looksLikeWorkloadPlan(planText) {
-			return fmt.Errorf("scenario %s returned empty or unparseable plan", scenario)
+			return fmt.Errorf(
+				"scenario %03d returned empty or unparseable plan",
+				scenarioCode,
+			)
 		}
 		signature := sqlshape.Signature(sqlText)
-		if err := store.Cache(ctx, scenario, signature, sqlText, planText); err != nil {
-			return fmt.Errorf("scenario %s cache workload plan: %w", scenario, err)
+		if err := store.Cache(
+			ctx,
+			scenarioCode,
+			signature,
+			sqlText,
+			planText,
+		); err != nil {
+			return fmt.Errorf(
+				"scenario %03d cache workload plan: %w",
+				scenarioCode,
+				err,
+			)
 		}
 	}
 	return nil

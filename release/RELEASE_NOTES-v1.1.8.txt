@@ -1,0 +1,18 @@
+gsbench v1.1.8
+
+- Make product, topology, capacity, data, metadata, and plan prechecks advisory.
+- Do not auto-optimize or block runnable scenarios when advisory checks warn.
+- Make restore and plan-scenario recover commands display recovery SQL only.
+- Remove automatic stale-run recovery and require explicit operator decisions.
+- Remove artificial connection, worker, and profile pressure gates.
+- Preserve independent concurrent ordinary runs and remove persistent fault mutual exclusion across plan scenarios 601-606.
+- Keep SQL/schema validation, Risk B/C authorization, and pre-mutation journaling as hard safety boundaries.
+- Treat meta_journal and meta_runs as audit-only data for plan faults; neither blocks fault execution nor decides recovery state.
+- Derive scenario 601/602 recovery exclusively from live catalog structure and keep recover/restore display-only.
+- Allow repeated same-scenario and cross-scenario fault commands; emit advisory state logs and continue.
+- Make repeated scenario 601 fault application idempotent with DROP INDEX IF EXISTS.
+- Bind scenario 202 calibration and pressure cursors to Hash Join with query-scoped openGauss hints, preventing cursor fast-start planning from selecting index Nested Loop.
+- Verify five 256MB-configured workers retain five calibrated 47.70MB HashBatchContext allocations and clean them up after completion.
+- Verify live scenario 601/602 double-fault execution, canonical recovery SQL, and ALREADY_RESTORED detection after operator-controlled recovery.
+
+Source commit: 9957c0a26b418f39d9b28e2594d285a8fdd422de

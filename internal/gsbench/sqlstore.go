@@ -19,78 +19,11 @@ type dbDatasetExecutor struct {
 	minFreeDiskPercent int
 }
 
-type recoveryJournalCatalog interface {
-	DatasetObjectExists(context.Context, DatasetObject) (bool, error)
-	ColumnExists(context.Context, string, string, string) (bool, error)
-	MigrateLegacyDatasetObject(context.Context, DatasetObject) error
-}
-
-func ensureRecoveryJournalSchema(
-	ctx context.Context,
-	catalog recoveryJournalCatalog,
-	schema string,
-	env Environment,
-) error {
-	quotedSchema, ok := quoteDatasetSchema(schema)
-	if !ok {
-		return fmt.Errorf("unsafe dataset schema %q", schema)
-	}
-	catalogSchema := strings.Trim(quotedSchema, `"`)
-	var journalObject DatasetObject
-	for _, statement := range DatasetDialectFor(env).TableDDL(schema) {
-		object, err := parseDatasetObject(statement)
-		if err != nil {
-			return err
-		}
-		if object.Kind == DatasetObjectTable &&
-			object.Name == "meta_journal" {
-			journalObject = object
-			break
-		}
-	}
-	if journalObject.Name == "" {
-		return fmt.Errorf("dataset metadata is missing meta_journal DDL")
-	}
-	exists, err := catalog.DatasetObjectExists(ctx, journalObject)
-	if err != nil {
-		return fmt.Errorf("inspect recovery journal: %w", err)
-	}
-	if !exists {
-		return nil
-	}
-	actionID, err := catalog.ColumnExists(
-		ctx,
-		catalogSchema,
-		journalObject.Name,
-		"action_id",
-	)
-	if err != nil {
-		return fmt.Errorf("inspect recovery journal contract: %w", err)
-	}
-	if actionID {
-		legacyID, legacyErr := catalog.ColumnExists(
-			ctx,
-			catalogSchema,
-			journalObject.Name,
-			"id",
-		)
-		if legacyErr != nil {
-			return fmt.Errorf(
-				"inspect legacy recovery journal contract: %w",
-				legacyErr,
-			)
-		}
-		if !legacyID {
-			return nil
-		}
-	}
-	if err := catalog.MigrateLegacyDatasetObject(
-		ctx,
-		journalObject,
-	); err != nil {
-		return fmt.Errorf("migrate legacy recovery journal: %w", err)
-	}
-	return nil
+// initializationDatasetExecutor only widens the execution budget for dataset
+// lifecycle SQL issued by init. Other dbDatasetExecutor users, including the
+// pre-restore stop request, retain the workload query timeout.
+type initializationDatasetExecutor struct {
+	dbDatasetExecutor
 }
 
 type datasetSQLTransaction interface {
@@ -156,6 +89,15 @@ func (t *databaseDatasetTransaction) ScanContext(
 
 func (e dbDatasetExecutor) Exec(ctx context.Context, query string, args ...any) error {
 	_, err := e.db.Exec(ctx, query, args...)
+	return err
+}
+
+func (e initializationDatasetExecutor) Exec(
+	ctx context.Context,
+	query string,
+	args ...any,
+) error {
+	_, err := e.db.execMaintenance(ctx, query, args...)
 	return err
 }
 
@@ -291,6 +233,7 @@ func (e dbDatasetExecutor) MigrateLegacyDatasetObject(
 	}
 	if object.Distribution != "" &&
 		object.Name != "meta_journal" &&
+		object.Name != "meta_plan_cache" &&
 		object.Name != "plan_data" {
 		distribution, mismatch, distributionErr :=
 			e.datasetDistributionMigration(ctx, object)
@@ -458,8 +401,9 @@ func (e dbDatasetExecutor) DatasetVersion(ctx context.Context, schema string) (s
 	var version string
 	err := e.db.Scan(
 		ctx,
-		"SELECT value FROM "+quotedSchema+".meta_dataset WHERE key=$1",
-		[]any{"dataset_version"},
+		"SELECT value FROM "+quotedSchema+
+			".meta_dataset WHERE key='dataset_version'",
+		nil,
 		&version,
 	)
 	if err == sql.ErrNoRows {
@@ -647,7 +591,12 @@ type datasetTableShape struct {
 	PrimaryKey string
 }
 
-var datasetWhitespaceRE = regexp.MustCompile(`\s+`)
+var (
+	datasetWhitespaceRE      = regexp.MustCompile(`\s+`)
+	datasetIndexTablespaceRE = regexp.MustCompile(
+		`\s+tablespace\s+[a-z_][a-z0-9_$]*`,
+	)
+)
 
 func expectedDatasetTableShape(ddl string) (datasetTableShape, error) {
 	open := strings.Index(ddl, "(")
@@ -767,12 +716,20 @@ func equalDatasetColumns(actual, expected []datasetColumnShape) bool {
 	}
 	seen := make(map[string]bool, len(actual))
 	for _, column := range actual {
-		if seen[column.Name] || expectedByName[column.Name] != column {
+		expectedColumn, exists := expectedByName[column.Name]
+		if seen[column.Name] || !exists ||
+			expectedColumn.NotNull != column.NotNull ||
+			!datasetColumnTypesEquivalent(column.Type, expectedColumn.Type) {
 			return false
 		}
 		seen[column.Name] = true
 	}
 	return true
+}
+
+func datasetColumnTypesEquivalent(actual, expected string) bool {
+	return actual == expected ||
+		(expected == "date" && actual == "timestamp(0)withouttimezone")
 }
 
 func datasetDistributionMatches(actual, expected string) bool {
@@ -821,29 +778,118 @@ func canonicalDatasetDistribution(
 	return "hash", keys, true
 }
 
+type datasetIndexShape struct {
+	unique         bool
+	name           string
+	target         string
+	method         string
+	methodExplicit bool
+	body           string
+}
+
 func datasetIndexMatches(actual, expected string) bool {
-	indexParts := func(definition string) (table, columns string) {
-		normalized := strings.ReplaceAll(definition, `"`, "")
-		upper := strings.ToUpper(normalized)
-		on := strings.Index(upper, " ON ")
-		if on < 0 {
-			return "", ""
-		}
-		rest := strings.TrimSpace(normalized[on+4:])
-		open := strings.LastIndex(rest, "(")
-		close := strings.LastIndex(rest, ")")
-		if open < 0 || close <= open {
-			return "", ""
-		}
-		target := strings.TrimSpace(rest[:open])
-		if using := strings.Index(strings.ToUpper(target), " USING "); using >= 0 {
-			target = strings.TrimSpace(target[:using])
-		}
-		return normalizeDatasetSQL(target), normalizeDatasetSQL(rest[open+1 : close])
+	actualShape, actualOK := parseDatasetIndexShape(actual)
+	expectedShape, expectedOK := parseDatasetIndexShape(expected)
+	return actualOK && expectedOK &&
+		actualShape.unique == expectedShape.unique &&
+		datasetIndexObjectMatches(actualShape.name, expectedShape.name) &&
+		datasetIndexObjectMatches(actualShape.target, expectedShape.target) &&
+		datasetIndexMethodMatches(actualShape, expectedShape) &&
+		actualShape.body == expectedShape.body
+}
+
+func datasetIndexMethodMatches(
+	actual,
+	expected datasetIndexShape,
+) bool {
+	if expected.methodExplicit {
+		return actual.methodExplicit && actual.method == expected.method
 	}
-	actualTable, actualColumns := indexParts(actual)
-	expectedTable, expectedColumns := indexParts(expected)
-	return actualTable == expectedTable && actualColumns == expectedColumns
+	if !actual.methodExplicit {
+		return true
+	}
+	return actual.method == "btree" || actual.method == "ubtree"
+}
+
+func parseDatasetIndexShape(definition string) (datasetIndexShape, bool) {
+	value := strings.ToLower(datasetWhitespaceRE.ReplaceAllString(
+		strings.TrimSpace(strings.ReplaceAll(definition, `"`, "")),
+		" ",
+	))
+	value = strings.Replace(value,
+		"create unique index if not exists ",
+		"create unique index ", 1,
+	)
+	value = strings.Replace(value,
+		"create index if not exists ",
+		"create index ", 1,
+	)
+
+	shape := datasetIndexShape{}
+	prefix := "create index "
+	if strings.HasPrefix(value, "create unique index ") {
+		shape.unique = true
+		prefix = "create unique index "
+	} else if !strings.HasPrefix(value, prefix) {
+		return datasetIndexShape{}, false
+	}
+	remainder := strings.TrimPrefix(value, prefix)
+	on := strings.Index(remainder, " on ")
+	if on <= 0 {
+		return datasetIndexShape{}, false
+	}
+	shape.name = strings.TrimSpace(remainder[:on])
+	rest := strings.TrimSpace(remainder[on+len(" on "):])
+	open := strings.Index(rest, "(")
+	if open <= 0 || !strings.Contains(rest[open+1:], ")") {
+		return datasetIndexShape{}, false
+	}
+	shape.target = strings.TrimSpace(rest[:open])
+	if using := strings.LastIndex(shape.target, " using "); using >= 0 {
+		shape.method = strings.TrimSpace(
+			shape.target[using+len(" using "):],
+		)
+		shape.methodExplicit = true
+		shape.target = strings.TrimSpace(shape.target[:using])
+	}
+	if !datasetIndexObjectValid(shape.name) ||
+		!datasetIndexObjectValid(shape.target) ||
+		shape.methodExplicit && !identifierRE.MatchString(shape.method) {
+		return datasetIndexShape{}, false
+	}
+	// CREATE INDEX without TABLESPACE follows the active default tablespace;
+	// pg_get_indexdef renders that resolved placement explicitly on Gauss.
+	// Placement is therefore ignored, while uniqueness, access method, keys,
+	// opclasses/options and predicates remain part of the comparison.
+	body := datasetIndexTablespaceRE.ReplaceAllString(
+		" "+strings.TrimSpace(rest[open:]),
+		"",
+	)
+	shape.body = normalizeDatasetSQL(body)
+	return shape, true
+}
+
+func datasetIndexObjectValid(value string) bool {
+	parts := strings.Split(value, ".")
+	if len(parts) == 0 || len(parts) > 2 {
+		return false
+	}
+	for _, part := range parts {
+		if !identifierRE.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func datasetIndexObjectMatches(actual, expected string) bool {
+	actualParts := strings.Split(actual, ".")
+	expectedParts := strings.Split(expected, ".")
+	if len(actualParts) == 2 && len(expectedParts) == 2 {
+		return actual == expected
+	}
+	return actualParts[len(actualParts)-1] ==
+		expectedParts[len(expectedParts)-1]
 }
 
 func legacyJournalMigrationStatements(
@@ -1107,20 +1153,20 @@ func screenLegacyPlanCacheRows(
 	table := quotedSchema + ".meta_plan_cache"
 	if columns["scenario"] {
 		expression := legacyJournalScenarioExpression(columns)
-		var unknown int64
+		var invalid int64
 		if err := db.Scan(
 			ctx,
 			"SELECT count(*) FROM "+table+
 				" WHERE ("+expression+") IS NULL",
 			nil,
-			&unknown,
+			&invalid,
 		); err != nil {
 			return fmt.Errorf("screen legacy plan cache scenarios: %w", err)
 		}
-		if unknown != 0 {
+		if invalid != 0 {
 			return fmt.Errorf(
 				"legacy plan cache contains %d unknown scenario rows",
-				unknown,
+				invalid,
 			)
 		}
 		var collisions int64
@@ -1146,9 +1192,18 @@ func screenLegacyPlanCacheRows(
 	if !columns["scenario_code"] {
 		return fmt.Errorf("meta_plan_cache has no scenario identity column")
 	}
-	codes := DefaultScenarioCatalog().Codes()
-	valid := make([]string, len(codes))
-	for index, code := range codes {
+	codes := legacyJournalScenarioCodes()
+	validCodes := make(map[ScenarioCode]bool, len(codes))
+	for _, code := range codes {
+		validCodes[code] = true
+	}
+	sortedCodes := make([]int, 0, len(validCodes))
+	for code := range validCodes {
+		sortedCodes = append(sortedCodes, int(code))
+	}
+	sort.Ints(sortedCodes)
+	valid := make([]string, len(sortedCodes))
+	for index, code := range sortedCodes {
 		valid[index] = fmt.Sprint(code)
 	}
 	var invalid int64
@@ -1208,7 +1263,7 @@ func legacyJournalScenarioCodes() map[string]ScenarioCode {
 	}
 	for legacy, canonical := range map[string]string{
 		"plan_stats_target":    "planchange_stats_target",
-		"plan_index_unusable":  "planchange_index_unusable",
+		"plan_index_unusable":  "planchange_stats_lookup",
 		"plan_stats_ndistinct": "planchange_stats_ndistinct",
 		"plan_stats_extended":  "planchange_stats_extended",
 		"plan_index_drop":      "planchange_index_drop",
@@ -1220,6 +1275,7 @@ func legacyJournalScenarioCodes() map[string]ScenarioCode {
 		}
 		codes[legacy] = definition.Code
 	}
+	codes["planchange_index_unusable"] = 602
 	return codes
 }
 
@@ -1281,8 +1337,21 @@ type sqlJournalStore struct {
 }
 
 func NewSQLJournal(db *Database, schema string) *Journal {
+	return NewSQLJournalWithValidation(db, schema, true)
+}
+
+func NewSQLJournalWithValidation(
+	db *Database,
+	schema string,
+	validationEnabled bool,
+) *Journal {
 	store := newSQLJournalStore(databaseJournalDB{db: db}, schema)
-	return NewJournal(store, dbActionExecutor{db: db}, db.journalTargetProduct())
+	return NewJournalWithValidation(
+		store,
+		dbActionExecutor{db: db},
+		validationEnabled,
+		db.journalTargetProduct(),
+	)
 }
 
 type journalRows interface {
@@ -1454,9 +1523,13 @@ func (s *sqlJournalStore) Pending(ctx context.Context, runID string) ([]Action, 
 	for rows.Next() {
 		var action Action
 		var (
-			kind, targetProduct                       string
-			original, forward, inverse, verify        string
-			legacyVerifyExpected, state, lastErrorRaw string
+			kind, targetProduct  string
+			forward, inverse     string
+			state                string
+			node, target         sql.NullString
+			original, verify     sql.NullString
+			legacyVerifyExpected sql.NullString
+			lastErrorRaw         sql.NullString
 		)
 		if err := rows.Scan(
 			&action.Sequence,
@@ -1464,8 +1537,8 @@ func (s *sqlJournalStore) Pending(ctx context.Context, runID string) ([]Action, 
 			&action.ScenarioCode,
 			&kind,
 			&targetProduct,
-			&action.Node,
-			&action.Target,
+			&node,
+			&target,
 			&original,
 			&forward,
 			&inverse,
@@ -1476,10 +1549,12 @@ func (s *sqlJournalStore) Pending(ctx context.Context, runID string) ([]Action, 
 		); err != nil {
 			return nil, err
 		}
+		action.Node = node.String
+		action.Target = target.String
 		action.Kind = ActionKind(kind)
 		action.TargetProduct = Product(targetProduct)
 		action.LegacySQL = storedJournalPayloadIsLegacy(
-			original, forward, inverse, verify,
+			original.String, forward, inverse, verify.String,
 		)
 		if action.LegacySQL && !action.Kind.valid() {
 			action.Kind = ActionSQLMutation
@@ -1487,12 +1562,15 @@ func (s *sqlJournalStore) Pending(ctx context.Context, runID string) ([]Action, 
 		if action.LegacySQL && action.TargetProduct == "" {
 			action.TargetProduct = ProductUnknown
 		}
-		action.Original = storedActionValuePayload(original)
+		action.Original = storedActionValuePayload(original.String)
 		action.Forward = storedSQLActionPayload(forward, "")
 		action.Inverse = storedSQLActionPayload(inverse, "")
-		action.Verify = storedSQLActionPayload(verify, legacyVerifyExpected)
+		action.Verify = storedSQLActionPayload(
+			verify.String,
+			legacyVerifyExpected.String,
+		)
 		action.State = MutationState(state)
-		action.LastError = lastErrorRaw
+		action.LastError = lastErrorRaw.String
 		if err := validateLoadedJournalAction(action); err != nil {
 			return nil, fmt.Errorf(
 				"validate journal action %s/%d: %w",
@@ -1770,9 +1848,19 @@ type actionSQLSessionDatabase interface {
 type dbActionExecutor struct{ db actionSQLDatabase }
 
 type sqlActionPayload struct {
-	SQL        string   `json:"sql,omitempty"`
-	SessionSQL []string `json:"session_sql,omitempty"`
-	Expected   string   `json:"expected,omitempty"`
+	SQL                     string   `json:"sql,omitempty"`
+	SessionSQL              []string `json:"session_sql,omitempty"`
+	Expected                string   `json:"expected,omitempty"`
+	Comparison              string   `json:"comparison,omitempty"`
+	SkipInverseWhenRestored bool     `json:"skip_inverse_when_restored,omitempty"`
+}
+
+func actionSkipsPlannedInverseWhenRestored(action Action) bool {
+	if len(action.Verify) == 0 {
+		return false
+	}
+	payload, err := decodeSQLActionPayload(action.Verify)
+	return err == nil && payload.SkipInverseWhenRestored
 }
 
 func (e dbActionExecutor) Preflight(_ context.Context, action Action) error {
@@ -1836,8 +1924,19 @@ func (e dbActionExecutor) VerifyRestored(
 	if err := e.db.Scan(ctx, payload.SQL, nil, &actual); err != nil {
 		return err
 	}
-	if !databaseValuesEqual(actual, payload.Expected) {
-		return fmt.Errorf("got %q, want %q", actual, payload.Expected)
+	switch payload.Comparison {
+	case "":
+		if !databaseValuesEqual(actual, payload.Expected) {
+			return fmt.Errorf("got %q, want %q", actual, payload.Expected)
+		}
+	case sqlVerifyComparisonIndexDDL:
+		if !datasetIndexMatches(actual, payload.Expected) {
+			return fmt.Errorf(
+				"index definition %q, expected %q",
+				actual,
+				payload.Expected,
+			)
+		}
 	}
 	return nil
 }
@@ -1913,6 +2012,26 @@ func preflightSQLActionPayload(
 			}
 		}
 		return nil
+	}
+	if payload.Comparison != "" {
+		if name != "verify" {
+			return fmt.Errorf(
+				"%s SQL payload cannot define a comparison",
+				name,
+			)
+		}
+		if payload.Comparison != sqlVerifyComparisonIndexDDL {
+			return fmt.Errorf(
+				"verify SQL payload comparison %q is unsupported",
+				payload.Comparison,
+			)
+		}
+		if strings.TrimSpace(payload.Expected) == "" {
+			return fmt.Errorf(
+				"verify SQL payload comparison %q requires an expected value",
+				payload.Comparison,
+			)
+		}
 	}
 	statements, err := legacySQLStatements(payload.SQL)
 	if err != nil {

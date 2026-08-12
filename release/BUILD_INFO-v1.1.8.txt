@@ -1,0 +1,14 @@
+product=gsbench
+version=v1.1.8
+source_commit=9957c0a26b418f39d9b28e2594d285a8fdd422de
+source_branch=main
+source_vcs_modified=false
+release_revision=r3
+build_date=2026-08-08
+go_version=go1.26.5
+target_os=linux
+target_arch=arm64
+cgo_enabled=0
+link_mode=static
+test_report=docs/V117_EXTREME_TEST_REPORT_20260807.md
+test_report_scope=v1.1.7 extreme baseline; v1.1.8 r3 verified with go test ./..., go vet ./..., race detection, and live repeated-fault/recovery acceptance for scenarios 601 and 602

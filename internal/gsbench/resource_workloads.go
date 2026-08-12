@@ -12,24 +12,22 @@ import (
 	"time"
 )
 
+const (
+	defaultPlanCacheObjectLimit = 64
+	defaultSessionCursorLimit   = 256
+	totalMemoryCompositeWorkMem = "SET work_mem='64MB'"
+)
+
 // ResourceWorkload is the allowlisted SQL shape for one lightweight resource
 // scenario. Dynamic values are always parameters; the only interpolated name
 // is a validated, quoted benchmark schema.
 type ResourceWorkload struct {
 	Code           ScenarioCode
-	Workers        int
-	Rows           int
 	Setup          string
 	Statement      string
-	PlanStatement  string
 	Cleanup        string
 	RequiredStream string
 }
-
-const (
-	resourcePreparedStatementLimit int64 = 512
-	resourceCursorLimit            int64 = 64
-)
 
 func ResourceWorkloadFor(code ScenarioCode, schema string, _ Environment) (ResourceWorkload, error) {
 	quoted, ok := quoteDatasetSchema(schema)
@@ -38,23 +36,18 @@ func ResourceWorkloadFor(code ScenarioCode, schema string, _ Environment) (Resou
 	}
 	fact := quoted + `.fact_sales`
 	accounts := quoted + `.accounts`
-	sortData := quoted + `.sort_data`
-	workload := ResourceWorkload{Code: code, Workers: 1, Rows: 10_000}
+	workload := ResourceWorkload{Code: code}
 	switch code {
 	case 201:
-		workload.Workers, workload.Rows = 8, 100_000
-		workload.Setup, workload.Cleanup = "SET work_mem='128MB'", "RESET work_mem"
-		workload.Statement = "SELECT id,group_id,sort_key,payload FROM " + sortData + " WHERE id BETWEEN $1 AND $2 ORDER BY payload,sort_key DESC,id"
+		workload.Setup, workload.Cleanup = "SET work_mem='256MB'", "RESET work_mem"
+		workload.Statement = "SELECT CAST(id AS text) AS id_text,CAST(customer_id AS text) AS customer_id_text,amount,payload FROM " + fact + " WHERE id BETWEEN $1 AND $2 ORDER BY payload,amount DESC,id"
 	case 202:
-		workload.Workers, workload.Rows = 8, 100_000
-		workload.Setup, workload.Cleanup = "SET work_mem='128MB'", "RESET work_mem"
-		workload.Statement = "SELECT p.group_id,count(*),sum(length(h.payload)) FROM " +
-			"(SELECT dist_key,id,group_id FROM " + sortData + " WHERE id BETWEEN $1 AND $2) p JOIN " +
-			"(SELECT dist_key,id,payload FROM " + sortData + " WHERE id BETWEEN $1 AND $2) h " +
-			"ON h.dist_key=p.dist_key AND h.id=p.id GROUP BY p.group_id"
+		workload.Setup, workload.Cleanup = "SET work_mem='256MB'", "RESET work_mem"
+		workload.Statement = "SELECT f1.product_id,sum(f1.amount),count(*) FROM " + fact + " f1 JOIN " + fact + " f2 ON f1.customer_id=f2.customer_id WHERE mod(f1.id,16)=0 GROUP BY f1.product_id ORDER BY sum(f1.amount) DESC"
 	case 203, 301:
-		workload.Statement = "SELECT CAST(sum(amount) AS VARCHAR(128)),CAST(avg(quantity) AS VARCHAR(128)),CAST(count(payload) AS VARCHAR(128)) FROM " + fact + " WHERE id BETWEEN $1 AND $2"
+		workload.Statement = "SELECT sum(amount),avg(quantity),CAST(count(payload) AS text) AS payload_count_text FROM " + fact + " WHERE id BETWEEN $1 AND $2"
 	case 204:
+		workload.Cleanup = "DEALLOCATE ALL"
 		workload.Statement = "SELECT sum(amount) FROM " + fact + " WHERE customer_id=$1 AND id >= $2"
 	case 205:
 		workload.Cleanup = "CLOSE ALL; ROLLBACK"
@@ -71,204 +64,59 @@ func ResourceWorkloadFor(code ScenarioCode, schema string, _ Environment) (Resou
 		workload.Statement = "UPDATE " + accounts + " SET balance=balance+0.01,updated_at=current_timestamp WHERE id=$1"
 	case 304:
 		workload.Setup, workload.Cleanup = "SET work_mem='64kB'", "RESET work_mem"
-		workload.Statement = "SELECT customer_id,CAST(sum(amount) AS VARCHAR(128)) FROM " + fact + " GROUP BY customer_id ORDER BY sum(amount) DESC"
+		workload.Statement = "SELECT customer_id,sum(amount) FROM " + fact + " GROUP BY customer_id ORDER BY sum(amount) DESC"
 	case 321:
-		workload.Statement = "SELECT CAST(id AS VARCHAR(128)),CAST(customer_id AS VARCHAR(128)),CAST(product_id AS VARCHAR(128)),CAST(store_id AS VARCHAR(128)),CAST(amount AS VARCHAR(128)),payload FROM " + fact + " WHERE id BETWEEN $1 AND $2"
+		workload.Statement = "SELECT CAST(id AS text) AS id_text,CAST(customer_id AS text) AS customer_id_text,CAST(product_id AS text) AS product_id_text,CAST(store_id AS text) AS store_id_text,amount,payload FROM " + fact + " WHERE id BETWEEN $1 AND $2"
 	case 322:
 		workload.Statement = "INSERT INTO " + quoted + ".network_ingress(run_id,dist_key,seq,payload) VALUES($1,$2,$3,$4)"
 	case 331:
 		workload.RequiredStream = "GATHER"
-		workload.Statement = "SELECT store_id,CAST(sum(amount) AS VARCHAR(128)),CAST(count(*) AS VARCHAR(128)) FROM " + fact + " GROUP BY store_id"
+		workload.Statement = "SELECT store_id,sum(amount),count(*) FROM " + fact + " GROUP BY store_id"
 	case 332:
 		workload.RequiredStream = "REDISTRIBUTE"
-		workload.Statement = "SELECT /*+ redistribute(f d) */ f.store_id,CAST(count(*) AS VARCHAR(128)),CAST(sum(f.amount) AS VARCHAR(128)) FROM " + fact + " f JOIN " + quoted + ".dist_join_data d ON f.customer_id=d.join_key GROUP BY f.store_id"
+		workload.Statement = "SELECT /*+ redistribute(f d) */ f.store_id,count(*),sum(f.amount) FROM " + fact + " f JOIN " + quoted + ".dist_join_data d ON f.customer_id=d.join_key GROUP BY f.store_id"
 	case 333:
 		workload.RequiredStream = "BROADCAST"
-		workload.Statement = "SELECT /*+ broadcast(d) */ f.product_id,CAST(sum(f.amount) AS VARCHAR(128)) FROM " + fact + " f JOIN " + quoted + ".dist_small_hash d ON f.product_id=d.product_id GROUP BY f.product_id"
+		workload.Statement = "SELECT /*+ broadcast(d) */ f.product_id,sum(f.amount) FROM " + fact + " f JOIN " + quoted + ".dist_small_hash d ON f.product_id=d.product_id GROUP BY f.product_id"
 	case 403:
 		workload.Statement = "SELECT 1"
 	case 404:
-		workload.Statement = "SELECT pg_sleep(1) WHERE $1 >= 0"
+		workload.Statement = "SELECT sum(f.amount) FROM " + fact + " f JOIN " + quoted + ".dim_product p ON p.id=f.product_id WHERE mod(f.id,101)=$1"
 	default:
 		return ResourceWorkload{}, fmt.Errorf("resource scenario %d is not implemented", code)
 	}
-	switch code {
-	case 201:
-		workload.PlanStatement = "SELECT id,group_id,sort_key,payload FROM " + sortData + " WHERE id BETWEEN 1 AND 100000 ORDER BY payload,sort_key DESC,id"
-	case 202:
-		workload.PlanStatement = "SELECT p.group_id,count(*),sum(length(h.payload)) FROM " +
-			"(SELECT dist_key,id,group_id FROM " + sortData + " WHERE id BETWEEN 1 AND 100000) p JOIN " +
-			"(SELECT dist_key,id,payload FROM " + sortData + " WHERE id BETWEEN 1 AND 100000) h " +
-			"ON h.dist_key=p.dist_key AND h.id=p.id GROUP BY p.group_id"
-	case 203, 301:
-		workload.PlanStatement = "SELECT CAST(sum(amount) AS VARCHAR(128)),CAST(avg(quantity) AS VARCHAR(128)),CAST(count(payload) AS VARCHAR(128)) FROM " + fact + " WHERE id BETWEEN 1 AND 10000"
-	case 204, 208:
-		workload.PlanStatement = "SELECT sum(amount) FROM " + fact + " WHERE customer_id=1 AND id >= 1"
-	case 205:
-		workload.PlanStatement = "SELECT id,payload FROM " + fact + " WHERE mod(id,97)=1"
-	case 302:
-		workload.PlanStatement = "SELECT balance,payload FROM " + accounts + " WHERE id=1"
-	case 303:
-		workload.PlanStatement = "UPDATE " + accounts + " SET balance=balance+0.01,updated_at=current_timestamp WHERE id=1"
-	case 321:
-		workload.PlanStatement = "SELECT CAST(id AS VARCHAR(128)),CAST(customer_id AS VARCHAR(128)),CAST(product_id AS VARCHAR(128)),CAST(store_id AS VARCHAR(128)),CAST(amount AS VARCHAR(128)),payload FROM " + fact + " WHERE id BETWEEN 1 AND 10000"
-	case 322:
-		workload.PlanStatement = "INSERT INTO " + quoted + ".network_ingress(run_id,dist_key,seq,payload) VALUES('gsbench-plan-preflight',0,1,'x')"
-	case 404:
-		workload.PlanStatement = "SELECT pg_sleep(1) WHERE 1 >= 0"
-	default:
-		workload.PlanStatement = workload.Statement
-	}
-	return workload, nil
-}
-
-func configuredResourceWorkloadFor(runtime *Runtime, code ScenarioCode) (ResourceWorkload, error) {
-	if runtime == nil {
-		return ResourceWorkload{}, fmt.Errorf("runtime is unavailable")
-	}
-	workload, err := ResourceWorkloadFor(
-		code,
-		runtime.Config.Data.Schema,
-		runtime.Environment,
-	)
-	if err != nil {
-		return ResourceWorkload{}, err
-	}
-	policy, configured := runtime.Config.ResourceWorkloads[code]
-	if !configured {
-		return workload, nil
-	}
-	if policy.Workers < 1 || policy.Workers > runtime.Config.Safety.MaxWorkers {
-		return ResourceWorkload{}, fmt.Errorf(
-			"resource workload %03d workers must be between 1 and safety.max_workers",
-			code,
-		)
-	}
-	if policy.Rows < 1 {
-		return ResourceWorkload{}, fmt.Errorf(
-			"resource workload %03d rows must be positive",
-			code,
-		)
-	}
-	if !resourceWorkMemRE.MatchString(policy.WorkMem) {
-		return ResourceWorkload{}, fmt.Errorf(
-			"resource workload %03d work_mem must be a positive kB, MB, or GB value",
-			code,
-		)
-	}
-	workload.Workers = policy.Workers
-	workload.Rows = policy.Rows
-	workload.Setup = "SET work_mem='" + policy.WorkMem + "'"
-	workload.PlanStatement = strings.NewReplacer(
-		"$1", "1",
-		"$2", strconv.Itoa(policy.Rows),
-	).Replace(workload.Statement)
 	return workload, nil
 }
 
 type resourceEvidence struct {
-	plan                   string
-	node                   string
-	streamBytes            float64
-	streamObservationError string
-	firstExecutionError    string
+	plan        string
+	node        string
+	streamBytes float64
 }
 
 func verifyResourceWorkload(code ScenarioCode, snapshot WorkerSnapshot, evidence resourceEvidence) Result {
 	result := Result{Scenario: DefaultScenarioCatalog().MustCode(code).Name, Outcome: OutcomeFailed}
-	errorEvidence := Evidence{
-		Metric: "errors", Actual: float64(snapshot.Errors), Available: true,
-	}
-	if evidence.firstExecutionError != "" {
-		errorEvidence.Details = map[string]any{
-			"first_execution_error": evidence.firstExecutionError,
-		}
-	}
-	result.Evidence = []Evidence{
-		{Metric: "operations", Actual: float64(snapshot.Operations), Available: true},
-		errorEvidence,
-		{Metric: "active_workers", Actual: float64(snapshot.Active), Available: true},
-	}
-	if snapshot.Errors > 0 {
-		result.Message = fmt.Sprintf("workload encountered %d execution errors", snapshot.Errors)
-		if evidence.firstExecutionError != "" {
-			result.Message += ": " + evidence.firstExecutionError
-		}
-		return result
-	}
-	if snapshot.Operations == 0 {
-		result.Message = "workload performed no operations"
-		return result
-	}
+	result.Evidence = []Evidence{{Metric: "operations", Actual: float64(snapshot.Operations), Available: true}}
 	if required := resourceRequiredStream(code); required != "" {
 		matched := strings.Contains(strings.ToUpper(evidence.plan), required)
 		direct := matched && evidence.node != "" && evidence.streamBytes > 0
-		details := map[string]any{"node": evidence.node}
-		if evidence.streamObservationError != "" {
-			details["observation_error"] = evidence.streamObservationError
-		}
-		result.Evidence = append(result.Evidence, Evidence{Metric: "required_" + strings.ToLower(required) + "_stream", Actual: evidence.streamBytes, Available: direct, Details: details})
-		result.Outcome = OutcomeSuccess
-		if direct {
+		result.Evidence = append(result.Evidence, Evidence{Metric: "required_" + strings.ToLower(required) + "_stream", Actual: evidence.streamBytes, Available: direct, Details: map[string]any{"node": evidence.node}})
+		if direct && snapshot.Operations > 0 {
+			result.Outcome = OutcomeSuccess
 			result.Message = "required distributed stream observed on " + evidence.node
 			return result
 		}
-		result.Message = fmt.Sprintf(
-			"bounded workload completed (%d operations); required distributed stream evidence is unavailable",
-			snapshot.Operations,
-		)
+		result.Outcome = OutcomeDegraded
+		result.Message = "required distributed stream or direct node evidence is unavailable"
 		return result
 	}
-	result.Outcome = OutcomeSuccess
-	result.Message = fmt.Sprintf("bounded workload completed (%d operations)", snapshot.Operations)
+	if snapshot.Operations > 0 {
+		result.Outcome = OutcomeDegraded
+		result.Message = "bounded workload completed; required resource metric is unavailable"
+		return result
+	}
+	result.Message = "workload performed no operations"
 	return result
-}
-
-func preserveFirstResourceExecutionError(current, candidate error) error {
-	if current != nil || candidate == nil || errors.Is(candidate, context.Canceled) {
-		return current
-	}
-	return candidate
-}
-
-func preserveFirstResourceExecutionErrorForContext(
-	current error,
-	operationContext context.Context,
-	candidate error,
-) error {
-	if operationContext != nil {
-		contextErr := operationContext.Err()
-		if contextErr != nil &&
-			(isRecognizedSQLWorkloadShutdownError(candidate) ||
-				isCanceledSQLProtocolShutdownError(candidate) ||
-				errors.Is(candidate, contextErr)) {
-			return current
-		}
-	}
-	return preserveFirstResourceExecutionError(current, candidate)
-}
-
-func isCanceledSQLProtocolShutdownError(candidate error) bool {
-	if candidate == nil {
-		return false
-	}
-	message := strings.ToLower(candidate.Error())
-	return strings.Contains(message, "unexpected message") &&
-		strings.Contains(message, "expected readyforquery")
-}
-
-func resourceEvidenceWithExecutionError(evidence resourceEvidence, executionErr error) resourceEvidence {
-	if executionErr != nil {
-		evidence.firstExecutionError = executionErr.Error()
-	}
-	return evidence
-}
-
-func preferResourceExecutionError(executionErr, stopErr error) error {
-	if executionErr != nil {
-		return executionErr
-	}
-	return stopErr
 }
 
 func resourceRequiredStream(code ScenarioCode) string {
@@ -285,15 +133,16 @@ func resourceRequiredStream(code ScenarioCode) string {
 }
 
 type resourceScenario struct {
-	code             ScenarioCode
-	name             string
-	workload         ResourceWorkload
-	workers          *sqlWorkload
-	evidence         resourceEvidence
-	sequence         atomic.Int64
-	workerSequences  sync.Map
-	executionErrorMu sync.Mutex
-	executionError   error
+	code              ScenarioCode
+	name              string
+	workload          ResourceWorkload
+	workers           *sqlWorkload
+	evidence          resourceEvidence
+	sequence          atomic.Int64
+	memoryMu          sync.Mutex
+	memoryObjects     map[int][]string
+	memoryObjectCount int
+	workerCapacity    int
 }
 
 func newResourceScenario(code ScenarioCode, name string) *resourceScenario {
@@ -308,7 +157,7 @@ func (s *resourceScenario) Prepare(ctx context.Context, rt *Runtime) error {
 	if rt == nil || rt.Database == nil {
 		return sql.ErrConnDone
 	}
-	workload, err := configuredResourceWorkloadFor(rt, s.code)
+	workload, err := ResourceWorkloadFor(s.code, rt.Config.Data.Schema, rt.Environment)
 	if err != nil {
 		return err
 	}
@@ -332,20 +181,33 @@ func (s *resourceScenario) Prepare(ctx context.Context, rt *Runtime) error {
 	}
 	if workload.RequiredStream != "" {
 		if err := s.observeRequiredStream(ctx, rt); err != nil {
-			s.evidence.streamObservationError = err.Error()
+			runtimeWarn(rt, PrecheckWarning{
+				ScenarioCode: s.Code(), Scenario: s.Name(),
+				Check: "required_stream", Object: workload.RequiredStream,
+				Actual: err.Error(), Expected: "stream_visible_in_explain",
+				Impact: "workload_continues_without_stream_evidence",
+			})
 		}
 	}
-	s.workers = newSQLWorkloadWithCleanup(ctx, rt, s.name, rt.Config.Safety.MaxWorkers, s.operation(rt), func(ctx context.Context, conn *sql.Conn, _ int) error {
+	workerCapacity := max(1, s.workerCapacity)
+	s.workers = newSQLWorkloadWithCleanup(ctx, rt, s.name, workerCapacity, s.operation(rt), func(ctx context.Context, conn *sql.Conn, _ int) error {
+		var cleanupErrors []error
 		for _, statement := range strings.Split(s.workload.Cleanup, ";") {
 			if statement = strings.TrimSpace(statement); statement != "" {
-				if _, err := conn.ExecContext(ctx, statement); err != nil && err != sql.ErrTxDone {
-					return err
+				if _, err := conn.ExecContext(ctx, statement); err != nil && !errors.Is(err, sql.ErrTxDone) {
+					cleanupErrors = append(cleanupErrors, err)
 				}
 			}
 		}
-		return nil
+		switch len(cleanupErrors) {
+		case 0:
+			return nil
+		case 1:
+			return cleanupErrors[0]
+		default:
+			return errors.Join(cleanupErrors...)
+		}
 	})
-	s.workers.group.work = s.trackWorkerErrors(s.workers.group.work)
 	return nil
 }
 
@@ -359,39 +221,39 @@ func (s *resourceScenario) operation(rt *Runtime) SQLWorkerOp {
 		n := s.sequence.Add(1)
 		switch s.code {
 		case 204:
-			workerSequence := s.nextWorkerSequence(workerID)
-			for _, statement := range resourcePlanCacheStatements(
-				rt.RunID,
-				workerID,
-				workerSequence,
-				s.workload.Statement,
-			) {
-				if _, err := conn.ExecContext(ctx, statement); err != nil {
-					return err
-				}
-			}
-			return nil
-		case 205:
-			if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil && !strings.Contains(strings.ToLower(err.Error()), "transaction") {
+			candidate := resourcePrepareName(rt.RunID, n)
+			name, create, _ := s.boundedMemoryObject(
+				workerID, candidate, 0, defaultPlanCacheObjectLimit,
+			)
+			if create {
+				_, err := conn.ExecContext(ctx, resourcePrepareStatement(rt.RunID, n, s.workload.Statement))
 				return err
 			}
-			workerSequence := s.nextWorkerSequence(workerID)
-			for _, statement := range resourceCursorStatements(
-				workerID,
-				workerSequence,
-				s.workload.Statement,
-			) {
-				var err error
-				if strings.HasPrefix(statement, "DECLARE ") {
-					_, err = conn.ExecContext(ctx, statement, int(workerSequence%97))
-				} else {
-					_, err = conn.ExecContext(ctx, statement)
-				}
-				if err != nil {
+			if name == "" {
+				_, err := conn.ExecContext(ctx, "SELECT 1")
+				return err
+			}
+			_, err := conn.ExecContext(ctx, resourceExecutePrepared(name))
+			return err
+		case 205:
+			candidate := "gsbench_cur_" + strconv.FormatInt(n, 10)
+			name, create, first := s.boundedMemoryObject(
+				workerID, candidate, 0, defaultSessionCursorLimit,
+			)
+			if !create {
+				_, err := conn.ExecContext(ctx, "SELECT 1")
+				return err
+			}
+			if first {
+				if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 					return err
 				}
 			}
-			return nil
+			if _, err := conn.ExecContext(ctx, "DECLARE "+name+" NO SCROLL CURSOR FOR "+s.workload.Statement, int(n%97)); err != nil {
+				return err
+			}
+			_, err := conn.ExecContext(ctx, "FETCH 1 FROM "+name)
+			return err
 		case 322:
 			_, err := conn.ExecContext(ctx, s.workload.Statement, rt.RunID, n%1024, n, strings.Repeat("x", 256))
 			return err
@@ -405,19 +267,7 @@ func (s *resourceScenario) operation(rt *Runtime) SQLWorkerOp {
 				return err
 			}
 			return tx.Commit()
-		case 201, 202:
-			rows, err := conn.QueryContext(
-				ctx,
-				s.workload.Statement,
-				1,
-				s.workload.Rows,
-			)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			return consumeRows(rows)
-		case 203, 301, 321:
+		case 201, 203, 301, 321:
 			rows, err := conn.QueryContext(ctx, s.workload.Statement, n%100000+1, n%100000+10000)
 			if err != nil {
 				return err
@@ -442,24 +292,46 @@ func (s *resourceScenario) operation(rt *Runtime) SQLWorkerOp {
 	}
 }
 
+func (s *resourceScenario) boundedMemoryObject(
+	workerID int,
+	candidate string,
+	reuseIndex int64,
+	limit int,
+) (name string, create, first bool) {
+	s.memoryMu.Lock()
+	defer s.memoryMu.Unlock()
+	if s.memoryObjects == nil {
+		s.memoryObjects = make(map[int][]string)
+	}
+	owned := s.memoryObjects[workerID]
+	if s.memoryObjectCount < limit {
+		s.memoryObjects[workerID] = append(owned, candidate)
+		s.memoryObjectCount++
+		return candidate, true, len(owned) == 0
+	}
+	if len(owned) == 0 {
+		return "", false, false
+	}
+	if reuseIndex < 0 {
+		reuseIndex = 0
+	}
+	return owned[reuseIndex%int64(len(owned))], false, false
+}
+
 func (s *resourceScenario) observeRequiredStream(ctx context.Context, rt *Runtime) error {
 	rows, err := rt.Database.Query(ctx, "EXPLAIN "+s.workload.Statement)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var lines []string
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return err
-		}
-		lines = append(lines, line)
-	}
-	if err := rows.Err(); err != nil {
+	plan, err := scanExplainRows(rows.Rows)
+	if err != nil {
 		return err
 	}
-	s.evidence.plan = strings.Join(lines, "\n")
+	s.evidence.plan = plan
+	if !strings.Contains(strings.ToUpper(s.evidence.plan), s.workload.RequiredStream) {
+		return fmt.Errorf("required %s stream was not present in EXPLAIN", s.workload.RequiredStream)
+	}
 	for _, node := range rt.Environment.Nodes {
 		if node.Role == NodeRoleDNPrimary || node.Role == NodeRoleCN {
 			s.evidence.node = node.Name
@@ -469,9 +341,7 @@ func (s *resourceScenario) observeRequiredStream(ctx context.Context, rt *Runtim
 	return nil
 }
 
-func (s *resourceScenario) Ramp(_ context.Context, _ *Runtime) error {
-	return s.workers.SetTarget(s.workload.Workers)
-}
+func (s *resourceScenario) Ramp(_ context.Context, _ *Runtime) error { return s.workers.SetTarget(1) }
 func (s *resourceScenario) Hold(ctx context.Context, rt *Runtime) error {
 	return waitContext(ctx, rt.Config.Run.Duration)
 }
@@ -479,55 +349,21 @@ func (s *resourceScenario) Verify(context.Context, *Runtime) (Result, error) {
 	if s.workers == nil {
 		return Result{}, fmt.Errorf("resource workload is unavailable")
 	}
-	evidence := resourceEvidenceWithExecutionError(
-		s.evidence,
-		s.firstExecutionError(),
-	)
-	return verifyResourceWorkload(s.code, s.workers.Snapshot(), evidence), nil
+	return verifyResourceWorkload(s.code, s.workers.Snapshot(), s.evidence), nil
+}
+func (s *resourceScenario) ExecutionSnapshot() WorkerSnapshot {
+	if s.workers == nil {
+		return WorkerSnapshot{}
+	}
+	return s.workers.Snapshot()
 }
 func (s *resourceScenario) Stop(ctx context.Context, _ *Runtime) error {
 	if s.workers == nil {
 		return nil
 	}
-	stopErr := s.workers.Stop(ctx)
-	return preferResourceExecutionError(
-		s.firstExecutionError(),
-		stopErr,
-	)
+	return s.workers.Stop(ctx)
 }
 func (s *resourceScenario) Restore(context.Context, *Runtime) error { return nil }
-
-func (s *resourceScenario) rememberExecutionError(
-	operationContext context.Context,
-	candidate error,
-) {
-	s.executionErrorMu.Lock()
-	defer s.executionErrorMu.Unlock()
-	s.executionError = preserveFirstResourceExecutionErrorForContext(
-		s.executionError,
-		operationContext,
-		candidate,
-	)
-}
-
-func (s *resourceScenario) firstExecutionError() error {
-	s.executionErrorMu.Lock()
-	defer s.executionErrorMu.Unlock()
-	return s.executionError
-}
-
-func (s *resourceScenario) trackWorkerErrors(work WorkFunc) WorkFunc {
-	return func(ctx context.Context, workerID int) error {
-		err := work(ctx, workerID)
-		s.rememberExecutionError(ctx, err)
-		return err
-	}
-}
-
-func (s *resourceScenario) nextWorkerSequence(workerID int) int64 {
-	value, _ := s.workerSequences.LoadOrStore(workerID, &atomic.Int64{})
-	return value.(*atomic.Int64).Add(1)
-}
 
 func ResourceScenarioFactories() map[ScenarioCode]ScenarioFactory {
 	factories := make(map[ScenarioCode]ScenarioFactory)
@@ -538,6 +374,8 @@ func ResourceScenarioFactories() map[ScenarioCode]ScenarioFactory {
 				return nil, fmt.Errorf("resource factory code mismatch: %d", definition.Code)
 			}
 			switch code {
+			case 201, 202:
+				return newWorkMemScenario(code, definition.Name)
 			case 207:
 				return newTotalMemoryScenario(definition.Name), nil
 			case 208:
@@ -567,75 +405,15 @@ func resourceIdentifier(runID string) string {
 }
 
 func resourcePrepareStatement(runID string, sequence int64, statement string) string {
-	return resourcePrepareStatementForWorker(runID, 0, sequence, statement)
+	return "PREPARE " + resourcePrepareName(runID, sequence) + "(bigint,bigint) AS " + statement
 }
 
-func resourcePreparedStatementName(
-	runID string,
-	workerID int,
-	slot int64,
-) string {
-	return "gsbench_pc_" +
-		resourceIdentifier(runID) + "_" +
-		strconv.Itoa(workerID) + "_" +
-		strconv.FormatInt(slot, 10)
+func resourcePrepareName(runID string, sequence int64) string {
+	return "gsbench_pc_" + resourceIdentifier(runID) + "_" + strconv.FormatInt(sequence, 10)
 }
 
-func resourcePrepareStatementForWorker(
-	runID string,
-	workerID int,
-	slot int64,
-	statement string,
-) string {
-	return "PREPARE " +
-		resourcePreparedStatementName(runID, workerID, slot) +
-		"(bigint,bigint) AS " +
-		statement
-}
-
-func resourcePlanCacheStatements(
-	runID string,
-	workerID int,
-	sequence int64,
-	statement string,
-) []string {
-	slot := (sequence-1)%resourcePreparedStatementLimit + 1
-	prepare := resourcePrepareStatementForWorker(
-		runID,
-		workerID,
-		slot,
-		statement,
-	)
-	if sequence <= resourcePreparedStatementLimit {
-		return []string{prepare}
-	}
-	return []string{
-		"DEALLOCATE " + resourcePreparedStatementName(runID, workerID, slot),
-		prepare,
-	}
-}
-
-func resourceCursorName(workerID int, slot int64) string {
-	return "gsbench_cur_" +
-		strconv.Itoa(workerID) + "_" +
-		strconv.FormatInt(slot, 10)
-}
-
-func resourceCursorStatements(
-	workerID int,
-	sequence int64,
-	statement string,
-) []string {
-	slot := (sequence-1)%resourceCursorLimit + 1
-	name := resourceCursorName(workerID, slot)
-	fetch := "FETCH 1 FROM " + name
-	if sequence > resourceCursorLimit {
-		return []string{fetch}
-	}
-	return []string{
-		"DECLARE " + name + " NO SCROLL CURSOR FOR " + statement,
-		fetch,
-	}
+func resourceExecutePrepared(name string) string {
+	return "EXECUTE " + name + "(0,0)"
 }
 
 func resourceRunID(runID string) (string, error) {
@@ -749,8 +527,8 @@ func (s *connectionChurnScenario) Prepare(ctx context.Context, rt *Runtime) erro
 	}
 	s.workSQL = workload
 	s.target = runtimeInt(rt, "scenario.connection_churn.workers", 1)
-	if s.target < 1 || s.target > rt.Config.Safety.MaxWorkers {
-		return fmt.Errorf("connection churn workers %d exceed safety maximum %d", s.target, rt.Config.Safety.MaxWorkers)
+	if s.target < 1 {
+		return fmt.Errorf("connection churn workers must be positive")
 	}
 	s.op = newConnectionChurnOperation(workload.Statement, func(opCtx context.Context, sequence int64) (churnConnection, error) {
 		conn, err := rt.Database.OpenTagged(opCtx, rt.RunID, s.name, "churn-"+strconv.FormatInt(sequence, 10))
@@ -759,7 +537,7 @@ func (s *connectionChurnScenario) Prepare(ctx context.Context, rt *Runtime) erro
 		}
 		return taggedChurnConnection{tagged: conn}, nil
 	})
-	s.group = NewWorkerGroup(ctx, rt.Config.Safety.MaxWorkers, s.op.Run)
+	s.group = NewWorkerGroup(ctx, s.target, s.op.Run)
 	return nil
 }
 
@@ -783,6 +561,12 @@ func (s *connectionChurnScenario) Verify(context.Context, *Runtime) (Result, err
 	)
 	return result, nil
 }
+func (s *connectionChurnScenario) ExecutionSnapshot() WorkerSnapshot {
+	if s.group == nil {
+		return WorkerSnapshot{}
+	}
+	return s.group.Snapshot()
+}
 func (s *connectionChurnScenario) Stop(ctx context.Context, _ *Runtime) error {
 	if s.group == nil {
 		return nil
@@ -795,20 +579,20 @@ func resourcePressureTarget(code ScenarioCode, capacity, safetyMaximum int) (int
 	if code != 404 {
 		return 0, fmt.Errorf("scenario %d has no multi-session pressure target", code)
 	}
-	if capacity < 1 || safetyMaximum < 1 {
-		return 0, fmt.Errorf("resource pressure capacity and safety maximum must be positive")
+	if capacity < 1 {
+		return 0, fmt.Errorf("resource pressure capacity must be positive")
 	}
-	target := capacity + 1
-	if target > safetyMaximum {
-		return 0, fmt.Errorf("safety maximum %d cannot exceed resource capacity %d", safetyMaximum, capacity)
-	}
-	return target, nil
+	return capacity + 1, nil
 }
 
 type resourcePressureScenario struct {
 	*resourceScenario
-	target   int
-	capacity int
+	target         int
+	status         ThreadPoolStatus
+	sessionCeiling int
+	established    int
+	peakPending    int
+	metricWarned   bool
 }
 
 func newResourcePressureScenario(code ScenarioCode, name string) *resourcePressureScenario {
@@ -816,35 +600,181 @@ func newResourcePressureScenario(code ScenarioCode, name string) *resourcePressu
 }
 
 func (s *resourcePressureScenario) Strategy() string {
-	return "thread_pool_queue_multi_session_pressure"
+	return "thread_pool_queue_observed_pending"
 }
 
 func (s *resourcePressureScenario) Prepare(ctx context.Context, rt *Runtime) error {
+	if rt == nil || rt.Database == nil {
+		return sql.ErrConnDone
+	}
+	status, err := sampleThreadPoolStatus(ctx, rt)
+	if err != nil {
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "thread_pool_metric", Object: "global_threadpool_status",
+			Actual: err.Error(), Expected: "readable_worker_status",
+			Impact: "one_worker_plus_one_session_will_be_attempted",
+		})
+		s.metricWarned = true
+		status = ThreadPoolStatus{Actual: 1}
+	}
+	facts, err := probeConnectionCapacity(ctx, rt)
+	if err != nil {
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "capacity", Object: "connection_headroom",
+			Actual: err.Error(), Expected: "readable_capacity",
+			Impact: "requested_sessions_will_still_be_attempted",
+		})
+	}
+	sessionCeiling := physicalSessionHeadroom(
+		facts.InstanceMax,
+		facts.Reserved,
+		facts.Existing,
+	)
+	target, err := resourcePressureTarget(s.code, status.Actual, sessionCeiling)
+	if err != nil {
+		return err
+	}
+	if sessionCeiling < target {
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "capacity", Object: "thread_queue_sessions",
+			Actual:   fmt.Sprintf("ceiling=%d target=%d", sessionCeiling, target),
+			Expected: fmt.Sprintf(">=%d", target),
+			Impact:   "target_may_not_be_reached",
+		})
+	}
+	s.resourceScenario.workerCapacity = target
 	if err := s.resourceScenario.Prepare(ctx, rt); err != nil {
 		return err
 	}
-	capacity := runtimeInt(rt, "scenario.threadpool_queue.worker_capacity", max(1, rt.Config.Safety.MaxWorkers/2))
-	target, err := resourcePressureTarget(s.code, capacity, rt.Config.Safety.MaxWorkers)
-	if err != nil {
-		return err
-	}
-	s.capacity, s.target = capacity, target
+	s.status, s.sessionCeiling, s.target = status, sessionCeiling, target
 	return nil
 }
 
-func (s *resourcePressureScenario) Ramp(context.Context, *Runtime) error {
-	return s.workers.SetTarget(s.target)
+func (s *resourcePressureScenario) Ramp(ctx context.Context, rt *Runtime) error {
+	if s.workers == nil {
+		return fmt.Errorf("thread queue workload is unavailable")
+	}
+	if err := s.workers.SetTarget(s.target); err != nil {
+		return err
+	}
+	return s.waitForSessions(ctx, rt)
 }
 
-func (s *resourcePressureScenario) Verify(ctx context.Context, rt *Runtime) (Result, error) {
-	result, err := s.resourceScenario.Verify(ctx, rt)
-	if err != nil {
-		return result, err
+func (s *resourcePressureScenario) waitForSessions(ctx context.Context, rt *Runtime) error {
+	timeout := 5 * time.Second
+	if rt != nil && rt.Config.Safety.QueryTimeout > 0 {
+		timeout = rt.Config.Safety.QueryTimeout
 	}
-	result.Evidence = append(result.Evidence,
-		Evidence{Metric: "configured_resource_capacity", Actual: float64(s.capacity), Available: true},
-		Evidence{Metric: "concurrent_pressure_sessions", Target: float64(s.target), Actual: float64(s.workers.Snapshot().Target), Available: true},
-	)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snapshot := s.workers.Snapshot()
+		if err := workerSnapshotError(snapshot); err != nil {
+			return fmt.Errorf("thread queue target is unreachable while establishing %d sessions: %w", s.target, err)
+		}
+		s.workers.mu.Lock()
+		established := len(s.workers.sessions)
+		s.workers.mu.Unlock()
+		if established >= s.target {
+			s.established = established
+			return nil
+		}
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			s.established = established
+			runtimeWarn(rt, PrecheckWarning{
+				ScenarioCode: s.Code(), Scenario: s.Name(),
+				Check: "runtime_target", Object: "thread_queue_sessions",
+				Actual:   fmt.Sprintf("established=%d target=%d", established, s.target),
+				Expected: fmt.Sprintf("%d", s.target),
+				Impact:   "established_sessions_will_be_held",
+			})
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *resourcePressureScenario) Hold(ctx context.Context, rt *Runtime) error {
+	if s.workers == nil {
+		return fmt.Errorf("thread queue workload is unavailable")
+	}
+	if err := workerSnapshotError(s.workers.Snapshot()); err != nil {
+		return err
+	}
+	if rt == nil || rt.Database == nil {
+		return sql.ErrConnDone
+	}
+	interval := rt.Config.Run.RampInterval
+	if interval <= 0 {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	timer := time.NewTimer(rt.Config.Run.Duration)
+	defer timer.Stop()
+	for {
+		if err := workerSnapshotError(s.workers.Snapshot()); err != nil {
+			return err
+		}
+		status, err := sampleThreadPoolStatus(ctx, rt)
+		if err != nil {
+			if !s.metricWarned {
+				runtimeWarn(rt, PrecheckWarning{
+					ScenarioCode: s.Code(), Scenario: s.Name(),
+					Check: "thread_pool_metric", Object: "global_threadpool_status",
+					Actual: err.Error(), Expected: "readable_worker_status",
+					Impact: "session_workload_continues_without_pending_metric",
+				})
+				s.metricWarned = true
+			}
+		} else {
+			s.status = status
+			if status.Pending > s.peakPending {
+				s.peakPending = status.Pending
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *resourcePressureScenario) Verify(context.Context, *Runtime) (Result, error) {
+	if s.workers == nil {
+		return Result{}, fmt.Errorf("thread queue workload is unavailable")
+	}
+	snapshot := s.workers.Snapshot()
+	result := Result{Scenario: s.name, Outcome: OutcomeFailed, Evidence: []Evidence{
+		{Metric: "operations", Actual: float64(snapshot.Operations), Available: true},
+		{Metric: "thread_pool_actual_workers", Actual: float64(s.status.Actual), Available: s.status.Actual > 0},
+		{Metric: "thread_pool_idle_workers", Actual: float64(s.status.Idle), Available: s.status.Actual > 0},
+		{Metric: "thread_pool_pending_sessions", Actual: float64(s.peakPending), Available: s.status.Actual > 0},
+		{Metric: "thread_queue_session_ceiling", Target: float64(s.target), Actual: float64(s.sessionCeiling), Available: s.sessionCeiling > 0},
+	}}
+	switch {
+	case snapshot.Errors > 0:
+		result.Message = workerSnapshotError(snapshot).Error()
+	case s.established < s.target:
+		result.Message = fmt.Sprintf("thread queue established %d sessions; require %d", s.established, s.target)
+	case s.peakPending <= 0:
+		result.Message = "thread queue produced no observed pending work"
+	default:
+		result.Outcome = OutcomeSuccess
+		result.Message = "thread queue pending work observed with established workload sessions"
+	}
 	return result, nil
 }
 
@@ -866,31 +796,6 @@ func memoryLifecycleFor(code ScenarioCode) (memoryLifecycle, error) {
 }
 
 type memoryComposite struct{ scenarios []*resourceScenario }
-
-func aggregateResourceScenarios(
-	scenarios []*resourceScenario,
-) (WorkerSnapshot, resourceEvidence) {
-	var snapshot WorkerSnapshot
-	var evidence resourceEvidence
-	for _, scenario := range scenarios {
-		if scenario == nil || scenario.workers == nil {
-			continue
-		}
-		part := scenario.workers.Snapshot()
-		snapshot.Target += part.Target
-		snapshot.Active += part.Active
-		snapshot.Operations += part.Operations
-		snapshot.Errors += part.Errors
-		snapshot.TotalLatency += part.TotalLatency
-		if evidence.firstExecutionError == "" {
-			evidence = resourceEvidenceWithExecutionError(
-				evidence,
-				scenario.firstExecutionError(),
-			)
-		}
-	}
-	return snapshot, evidence
-}
 
 func (c *memoryComposite) Target() int {
 	total := 0
@@ -917,7 +822,18 @@ func (c *memoryComposite) SetTarget(target int) error {
 }
 
 func (c *memoryComposite) Snapshot() WorkerSnapshot {
-	snapshot, _ := aggregateResourceScenarios(c.scenarios)
+	var snapshot WorkerSnapshot
+	for _, scenario := range c.scenarios {
+		part := scenario.workers.Snapshot()
+		snapshot.Target += part.Target
+		snapshot.Active += part.Active
+		snapshot.Operations += part.Operations
+		snapshot.Errors += part.Errors
+		snapshot.TotalLatency += part.TotalLatency
+		if snapshot.FirstError == "" {
+			snapshot.FirstError = part.FirstError
+		}
+	}
 	return snapshot
 }
 
@@ -934,7 +850,7 @@ func (c *memoryComposite) Stop(ctx context.Context) error {
 type totalMemoryScenario struct {
 	name      string
 	composite memoryComposite
-	control   ControlResult
+	target    int
 }
 
 func newTotalMemoryScenario(name string) *totalMemoryScenario {
@@ -942,9 +858,16 @@ func newTotalMemoryScenario(name string) *totalMemoryScenario {
 }
 func (s *totalMemoryScenario) Code() ScenarioCode { return 207 }
 func (s *totalMemoryScenario) Name() string       { return s.name }
-func (s *totalMemoryScenario) Strategy() string   { return "composite_total_memory_controller" }
+func (s *totalMemoryScenario) Strategy() string   { return "memory_pressure_workers" }
 
 func (s *totalMemoryScenario) Prepare(ctx context.Context, rt *Runtime) error {
+	if rt == nil {
+		return sql.ErrConnDone
+	}
+	target := runtimeInt(rt, "scenario.memory_total_pressure.workers", 4)
+	if target < 1 {
+		return fmt.Errorf("memory pressure workers must be positive")
+	}
 	plan, err := memoryLifecycleFor(s.Code())
 	if err != nil {
 		return err
@@ -952,32 +875,53 @@ func (s *totalMemoryScenario) Prepare(ctx context.Context, rt *Runtime) error {
 	for _, code := range plan.AllocationCodes {
 		definition := DefaultScenarioCatalog().MustCode(code)
 		child := newResourceScenario(code, s.name+"_"+definition.Name)
+		child.workerCapacity = target
 		if err := child.Prepare(ctx, rt); err != nil {
 			return err
 		}
+		if code == 201 || code == 202 {
+			child.workload.Setup = totalMemoryCompositeWorkMem
+		}
 		s.composite.scenarios = append(s.composite.scenarios, child)
 	}
+	s.target = target
 	return nil
 }
 
-func (s *totalMemoryScenario) Ramp(ctx context.Context, rt *Runtime) error {
-	minimum := len(s.composite.scenarios)
-	if rt.Config.Safety.MaxWorkers < minimum {
-		return fmt.Errorf("total memory requires at least %d safe workers", minimum)
+func (s *totalMemoryScenario) Ramp(context.Context, *Runtime) error {
+	if len(s.composite.scenarios) == 0 {
+		return fmt.Errorf("memory pressure workload is unavailable")
 	}
-	s.control = (Controller{Config: ControllerConfig{Target: float64(runtimeInt(rt, "scenario.memory_total_pressure.target_percent", 90)), MinWorkers: minimum, MaxWorkers: minimum, Step: 1, RequiredSamples: 1, Interval: rt.Config.Run.RampInterval}, Actuator: &s.composite, Sample: func(context.Context) Sample {
-		return Sample{Available: false, Errors: s.composite.Snapshot().Errors}
-	}}).Run(ctx)
-	return s.control.Err
+	return s.composite.SetTarget(s.target)
 }
 func (s *totalMemoryScenario) Hold(ctx context.Context, rt *Runtime) error {
-	return waitContext(ctx, rt.Config.Run.Duration)
+	if err := workerSnapshotError(s.composite.Snapshot()); err != nil {
+		return err
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(rt.Config.Run.Duration)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		case <-ticker.C:
+			if err := workerSnapshotError(s.composite.Snapshot()); err != nil {
+				return err
+			}
+		}
+	}
 }
 func (s *totalMemoryScenario) Verify(context.Context, *Runtime) (Result, error) {
-	snapshot, evidence := aggregateResourceScenarios(s.composite.scenarios)
-	result := verifyResourceWorkload(s.Code(), snapshot, evidence)
-	result.Evidence = append(result.Evidence, Evidence{Metric: "composed_memory_mechanisms", Target: 4, Actual: float64(len(s.composite.scenarios)), Available: len(s.composite.scenarios) == 4})
+	result := verifyResourceWorkload(s.Code(), s.composite.Snapshot(), resourceEvidence{})
+	result.Evidence = append(result.Evidence, Evidence{Metric: "memory_pressure_workers", Target: float64(s.target), Actual: float64(s.composite.Target()), Available: true})
 	return result, nil
+}
+func (s *totalMemoryScenario) ExecutionSnapshot() WorkerSnapshot {
+	return s.composite.Snapshot()
 }
 func (s *totalMemoryScenario) Stop(ctx context.Context, _ *Runtime) error {
 	return s.composite.Stop(ctx)
@@ -1034,33 +978,25 @@ func (s *memoryRetentionScenario) Ramp(ctx context.Context, rt *Runtime) error {
 			return err
 		}
 	}
-	for _, scenario := range s.scenarios {
-		if err := scenario.workers.group.WaitIdle(ctx); err != nil {
-			return err
-		}
-	}
 	s.allocationStopped = true
 	return nil
 }
 
 func (s *memoryRetentionScenario) Hold(ctx context.Context, rt *Runtime) error {
 	s.operationsBeforeHold = s.operations()
-	defer func() {
-		s.operationsAfterHold = s.operations()
-	}()
 	if !s.allocationStopped {
 		return fmt.Errorf("memory retention allocation is still active")
 	}
 	if err := waitContext(ctx, rt.Config.Run.Duration); err != nil {
 		return err
 	}
+	s.operationsAfterHold = s.operations()
 	return nil
 }
 
 func (s *memoryRetentionScenario) Verify(context.Context, *Runtime) (Result, error) {
-	snapshot, evidence := aggregateResourceScenarios(s.scenarios)
-	snapshot.Operations = s.operationsAfterHold
-	result := verifyResourceWorkload(s.Code(), snapshot, evidence)
+	snapshot := WorkerSnapshot{Operations: s.operationsAfterHold}
+	result := verifyResourceWorkload(s.Code(), snapshot, resourceEvidence{})
 	stable := s.allocationStopped && s.operationsAfterHold == s.operationsBeforeHold
 	result.Evidence = append(result.Evidence, Evidence{Metric: "retained_session_observation", Actual: float64(s.operationsAfterHold - s.operationsBeforeHold), Available: stable})
 	if !stable {
@@ -1068,6 +1004,21 @@ func (s *memoryRetentionScenario) Verify(context.Context, *Runtime) (Result, err
 		result.Message = "allocation continued during the retention observation window"
 	}
 	return result, nil
+}
+func (s *memoryRetentionScenario) ExecutionSnapshot() WorkerSnapshot {
+	var combined WorkerSnapshot
+	for _, scenario := range s.scenarios {
+		part := scenario.ExecutionSnapshot()
+		combined.Target += part.Target
+		combined.Active += part.Active
+		combined.Operations += part.Operations
+		combined.Errors += part.Errors
+		combined.TotalLatency += part.TotalLatency
+		if combined.FirstError == "" {
+			combined.FirstError = part.FirstError
+		}
+	}
+	return combined
 }
 
 func (s *memoryRetentionScenario) Stop(ctx context.Context, _ *Runtime) error {
@@ -1083,6 +1034,9 @@ func (s *memoryRetentionScenario) Stop(ctx context.Context, _ *Runtime) error {
 func (s *memoryRetentionScenario) Restore(context.Context, *Runtime) error { return nil }
 
 func (s *memoryRetentionScenario) operations() int64 {
-	snapshot, _ := aggregateResourceScenarios(s.scenarios)
-	return snapshot.Operations
+	var total int64
+	for _, scenario := range s.scenarios {
+		total += scenario.workers.Snapshot().Operations
+	}
+	return total
 }

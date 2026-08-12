@@ -9,44 +9,7 @@ const (
 	planDataWeight   int64 = 12
 	planDataRowBytes int64 = 640
 	planDataMinRows  int64 = 1_000_000
-
-	planDataLookupIndexColumns     = "lookup_key,dist_key,id"
-	planStatsTargetIndexColumns    = "stats_target_key,dist_key,id"
-	planStatsNDistinctIndexColumns = "stats_ndistinct_key,dist_key,id"
-	planStatsCorrIndexColumns      = "stats_corr_a,stats_corr_b,dist_key,id"
-	planIndexUnusableColumns       = "index_unusable_key,dist_key,id"
-	planIndexDropColumns           = "index_drop_key,dist_key,id"
-	planIndexShapeGoodColumns      = "index_shape_lead,index_shape_tail,dist_key,id"
-	planIndexShapeBadColumns       = "index_shape_tail,index_shape_lead,dist_key,id"
 )
-
-type planDataIndexDefinition struct {
-	Name    string
-	Columns string
-}
-
-var planDataIndexDefinitions = []planDataIndexDefinition{
-	{Name: "plan_data_lookup_idx", Columns: planDataLookupIndexColumns},
-	{Name: "plan_stats_target_idx", Columns: planStatsTargetIndexColumns},
-	{Name: "plan_stats_ndistinct_idx", Columns: planStatsNDistinctIndexColumns},
-	{Name: "plan_stats_corr_idx", Columns: planStatsCorrIndexColumns},
-	{Name: "plan_index_unusable_idx", Columns: planIndexUnusableColumns},
-	{Name: "plan_index_drop_idx", Columns: planIndexDropColumns},
-	{Name: "plan_index_shape_good_idx", Columns: planIndexShapeGoodColumns},
-}
-
-func planDataIndexDefinitionFor(name string) (planDataIndexDefinition, bool) {
-	for _, definition := range planDataIndexDefinitions {
-		if definition.Name == name {
-			return definition, true
-		}
-	}
-	return planDataIndexDefinition{}, false
-}
-
-func planScenarioIndexDefinitions() []planDataIndexDefinition {
-	return planDataIndexDefinitions[1:]
-}
 
 type TableMigration struct {
 	Name        string
@@ -59,6 +22,106 @@ type TableColumn struct {
 	Table       string
 	Name        string
 	Declaration string
+}
+
+type planIndexDefinition struct {
+	Name    string
+	Table   string
+	Columns []string
+	Unique  bool
+}
+
+var canonicalPlanIndexDefinitions = [...]planIndexDefinition{
+	{Name: "plan_data_lookup_idx", Table: "plan_data", Columns: []string{"lookup_key", "dist_key"}, Unique: true},
+	{Name: "plan_stats_target_idx", Table: "plan_data", Columns: []string{"stats_target_key", "dist_key", "id"}},
+	{Name: "plan_stats_ndistinct_idx", Table: "plan_data", Columns: []string{"stats_ndistinct_key", "dist_key", "id"}},
+	{Name: "plan_stats_corr_idx", Table: "plan_data", Columns: []string{"stats_corr_a", "stats_corr_b", "dist_key", "id"}},
+	{Name: "plan_index_unusable_idx", Table: "plan_data", Columns: []string{"index_unusable_key", "dist_key", "id"}},
+	{Name: "plan_index_drop_idx", Table: "plan_data", Columns: []string{"index_drop_key", "dist_key", "id"}},
+	{Name: "plan_index_shape_good_idx", Table: "plan_data", Columns: []string{"index_shape_lead", "index_shape_tail", "dist_key", "id"}},
+}
+
+const planIndexDefinitionQuery = `SELECT pg_catalog.pg_get_indexdef(c.oid)
+	FROM pg_catalog.pg_class c
+	JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+	WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='i'`
+
+func planIndexDefinitions() []planIndexDefinition {
+	definitions := make([]planIndexDefinition, len(canonicalPlanIndexDefinitions))
+	for index, definition := range canonicalPlanIndexDefinitions {
+		definitions[index] = definition
+		definitions[index].Columns = append([]string(nil), definition.Columns...)
+	}
+	return definitions
+}
+
+func planIndexDefinitionByName(name string) (planIndexDefinition, bool) {
+	for _, definition := range planIndexDefinitions() {
+		if definition.Name == name {
+			return definition, true
+		}
+	}
+	return planIndexDefinition{}, false
+}
+
+func planIndexDDL(
+	schema string,
+	definition planIndexDefinition,
+	ifNotExists bool,
+) (string, error) {
+	quotedSchema, ok := quoteDatasetSchema(schema)
+	if !ok {
+		return "", fmt.Errorf("unsafe dataset schema %q", schema)
+	}
+	if !identifierRE.MatchString(definition.Name) ||
+		!identifierRE.MatchString(definition.Table) ||
+		len(definition.Columns) == 0 {
+		return "", fmt.Errorf("invalid plan index definition %+v", definition)
+	}
+	for _, column := range definition.Columns {
+		if !identifierRE.MatchString(column) {
+			return "", fmt.Errorf(
+				"invalid plan index column %q for %s",
+				column,
+				definition.Name,
+			)
+		}
+	}
+	existenceClause := ""
+	if ifNotExists {
+		existenceClause = " IF NOT EXISTS"
+	}
+	uniqueClause := ""
+	if definition.Unique {
+		uniqueClause = " UNIQUE"
+	}
+	return fmt.Sprintf(
+		"CREATE%s INDEX%s %s ON %s.%s (%s)",
+		uniqueClause,
+		existenceClause,
+		definition.Name,
+		quotedSchema,
+		definition.Table,
+		strings.Join(definition.Columns, ","),
+	), nil
+}
+
+func planIndexDefinitionLookupSQL(
+	schema string,
+	definition planIndexDefinition,
+) (string, error) {
+	if !identifierRE.MatchString(schema) ||
+		!identifierRE.MatchString(definition.Name) {
+		return "", fmt.Errorf(
+			"unsafe plan index lookup %q.%q",
+			schema,
+			definition.Name,
+		)
+	}
+	return strings.NewReplacer(
+		"$1", "'"+schema+"'",
+		"$2", "'"+definition.Name+"'",
+	).Replace(planIndexDefinitionQuery), nil
 }
 
 func planDataDDL(schema string) []string {
@@ -93,26 +156,28 @@ func planDataColumns() []TableColumn {
 }
 
 func planDataPostMigrationDDL(schema string) []string {
-	quotedSchema, ok := quoteDatasetSchema(schema)
-	if !ok {
-		return nil
-	}
-	table := quotedSchema + ".plan_data"
-	statements := make([]string, 0, len(planDataIndexDefinitions))
-	for _, definition := range planDataIndexDefinitions {
-		statements = append(statements, fmt.Sprintf(
-			"CREATE INDEX %s ON %s (%s)",
-			definition.Name,
-			table,
-			definition.Columns,
-		))
+	definitions := planIndexDefinitions()
+	statements := make([]string, 0, len(definitions))
+	for _, definition := range definitions {
+		statement, err := planIndexDDL(schema, definition, false)
+		if err != nil {
+			return nil
+		}
+		statements = append(statements, statement)
 	}
 	return statements
 }
 
 func isPlanDataIndexDDL(statement string) bool {
-	for _, definition := range planDataIndexDefinitions {
-		if strings.HasPrefix(statement, "CREATE INDEX "+definition.Name+" ") {
+	for _, definition := range planIndexDefinitions() {
+		prefix := "CREATE INDEX "
+		if definition.Unique {
+			prefix = "CREATE UNIQUE INDEX "
+		}
+		if strings.HasPrefix(
+			statement,
+			prefix+definition.Name+" ",
+		) {
 			return true
 		}
 	}
@@ -124,12 +189,7 @@ func planDataValues() string {
 		g,
 		g,
 		CASE WHEN mod(g,100)<95 THEN 1 ELSE mod(g,1000) END,
-		CASE
-			WHEN mod(g,100)<85 THEN 1
-			WHEN mod(g,100)<90 THEN 2
-			WHEN mod(g,100)<95 THEN 3
-			ELSE mod(g,1000)+2
-		END,
+		CASE WHEN mod(g,100)<80 THEN mod(g,4)+1 ELSE mod(g,1000)+100 END,
 		mod(g,1000000)+1,
 		mod(g,1000),
 		mod(g,1000),
@@ -191,19 +251,8 @@ func planDataMigrations(schema string) []TableMigration {
 			SourceTable: "plan_data",
 			BatchSize:   100_000,
 			UpdateSQL: fmt.Sprintf(`UPDATE %s.plan_data SET
-			stats_target_key=CASE
-				WHEN mod(id,100)<85 THEN 1
-				WHEN mod(id,100)<90 THEN 2
-				WHEN mod(id,100)<95 THEN 3
-				ELSE stats_target_key
-			END
-			WHERE id BETWEEN $1 AND $2
-			  AND stats_target_key<>CASE
-				WHEN mod(id,100)<85 THEN 1
-				WHEN mod(id,100)<90 THEN 2
-				WHEN mod(id,100)<95 THEN 3
-				ELSE stats_target_key
-			  END`, quotedSchema),
+			stats_target_key=CASE WHEN mod(id,100)<80 THEN mod(id,4)+1 ELSE mod(id,1000)+100 END
+			WHERE id BETWEEN $1 AND $2`, quotedSchema),
 		},
 	}
 }

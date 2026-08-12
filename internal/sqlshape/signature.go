@@ -13,9 +13,8 @@ func Signature(sql string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Canonical normalizes formatting and replaces string/numeric literals and
-// existing question-mark placeholders with the same token. It is used only
-// for matching observed SQL to cached plans; its output is never executed.
+// Canonical normalizes formatting and replaces literal and bind values with a
+// common token. The result is used only for matching and must never be run.
 func Canonical(sql string) string {
 	tokens := make([]string, 0, len(sql)/3)
 	for i := 0; i < len(sql); {
@@ -57,7 +56,7 @@ func Canonical(sql string) string {
 				i++
 			}
 			tokens = append(tokens, "?")
-		case isDigit(sql[i]) || (sql[i] == '.' && i+1 < len(sql) && isDigit(sql[i+1])):
+		case isDigit(sql[i]) || sql[i] == '.' && i+1 < len(sql) && isDigit(sql[i+1]):
 			i = skipNumber(sql, i)
 			tokens = append(tokens, "?")
 		case isWordStart(sql[i]):
@@ -79,14 +78,12 @@ func Canonical(sql string) string {
 }
 
 func skipQuoted(sql string, start int, quote byte) int {
-	i := start + 1
-	for i < len(sql) {
+	for i := start + 1; i < len(sql); i++ {
 		if sql[i] != quote {
-			i++
 			continue
 		}
 		if i+1 < len(sql) && sql[i+1] == quote {
-			i += 2
+			i++
 			continue
 		}
 		return i + 1

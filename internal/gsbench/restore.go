@@ -18,13 +18,14 @@ type RestoreRequest struct {
 	RunID  string
 	DryRun bool
 
-	afterSuccess     func(context.Context) error
+	afterSuccess     func(context.Context, RestoreLock) error
 	completedOutcome Outcome
 }
 
 type RestoreRun struct {
-	RunID     string
-	StartedAt time.Time
+	RunID         string
+	StartedAt     time.Time
+	ScenarioCodes []ScenarioCode
 }
 
 type RestoreDiscovery struct {
@@ -153,7 +154,7 @@ func (l *localRestoreLock) Release() error {
 
 type RestoreCoordinatorBackend interface {
 	AcquireRestoreLock(context.Context) (RestoreLock, error)
-	DiscoverRestore(context.Context, string) (RestoreDiscovery, error)
+	DiscoverRestore(context.Context, string, bool) (RestoreDiscovery, error)
 	MarkRestoreRequested(context.Context, string) error
 	StopTaggedSessions(context.Context, string) error
 	RestoreActionGroup(context.Context, []Action) error
@@ -161,6 +162,10 @@ type RestoreCoordinatorBackend interface {
 	RedetectTopology(context.Context) error
 	VerifyRestore(context.Context, []string, []Action) error
 	MarkRestoreOutcome(context.Context, string, Outcome) error
+}
+
+type restoreOwnershipValidator interface {
+	ValidateRestoreOwnership(context.Context) error
 }
 
 type restoreDeadlineBackend interface {
@@ -171,22 +176,41 @@ type restoreFinalizationDeadlineBackend interface {
 	RestoreFinalizationTimeout() time.Duration
 }
 
+type restoreActionReconciliationBackend interface {
+	ReconcileRestoredActions(context.Context, []Action) error
+}
+
 const maximumRestoreFinalizationTimeout = 5 * time.Second
 
 type RestoreCoordinator struct {
-	backend RestoreCoordinatorBackend
+	backend           RestoreCoordinatorBackend
+	validationEnabled bool
 }
 
 type RestoreSummary struct {
-	RunIDs         []string
-	PlannedActions []Action
-	Outcome        Outcome
-	Failed         bool
-	Err            error
+	Runs                  []RestoreRun
+	RunIDs                []string
+	PlannedActions        []Action
+	DiscoveryComplete     bool
+	RestoreLockReleased   bool
+	AfterSuccessAttempted bool
+	Outcome               Outcome
+	Failed                bool
+	Err                   error
 }
 
 func NewRestoreCoordinator(backend RestoreCoordinatorBackend) *RestoreCoordinator {
-	return &RestoreCoordinator{backend: backend}
+	return NewRestoreCoordinatorWithValidation(backend, true)
+}
+
+func NewRestoreCoordinatorWithValidation(
+	backend RestoreCoordinatorBackend,
+	validationEnabled bool,
+) *RestoreCoordinator {
+	return &RestoreCoordinator{
+		backend:           backend,
+		validationEnabled: validationEnabled,
+	}
 }
 
 func (r *RestoreCoordinator) Restore(
@@ -204,16 +228,22 @@ func (r *RestoreCoordinator) Restore(
 	}
 
 	if request.DryRun {
-		discovery, err := r.backend.DiscoverRestore(ctx, request.RunID)
+		discovery, err := r.backend.DiscoverRestore(
+			ctx,
+			request.RunID,
+			true,
+		)
 		runs, actions, mergeErr := prepareRestorePlan(discovery, request.RunID)
 		err = errors.Join(err, mergeErr)
 		if err != nil {
 			return failedRestoreSummary(runs, actions, err)
 		}
 		return RestoreSummary{
-			RunIDs:         runs,
-			PlannedActions: actions,
-			Outcome:        OutcomeSuccess,
+			Runs:              runs,
+			RunIDs:            restoreRunIDs(runs),
+			PlannedActions:    actions,
+			DiscoveryComplete: true,
+			Outcome:           OutcomeSuccess,
 		}
 	}
 
@@ -236,8 +266,25 @@ func (r *RestoreCoordinator) Restore(
 			nil, nil, fmt.Errorf("acquire restore mutex: no lock returned"),
 		)
 	}
+	if validator, ok := r.backend.(restoreOwnershipValidator); ok {
+		if err := validator.ValidateRestoreOwnership(ctx); err != nil {
+			releaseErr := lock.Release()
+			return failedRestoreSummary(
+				nil,
+				nil,
+				errors.Join(
+					fmt.Errorf("validate restore schema ownership: %w", err),
+					wrapRestoreError("release restore mutex", releaseErr),
+				),
+			)
+		}
+	}
 
-	discovery, discoverErr := r.backend.DiscoverRestore(ctx, request.RunID)
+	discovery, discoverErr := r.backend.DiscoverRestore(
+		ctx,
+		request.RunID,
+		false,
+	)
 	runs, actions, planErr := prepareRestorePlan(discovery, request.RunID)
 	if err := errors.Join(discoverErr, planErr); err != nil {
 		releaseErr := lock.Release()
@@ -247,16 +294,18 @@ func (r *RestoreCoordinator) Restore(
 			errors.Join(err, wrapRestoreError("release restore mutex", releaseErr)),
 		)
 	}
+	runIDs := restoreRunIDs(runs)
 
 	var errs []error
-	for _, runID := range runs {
+	var actionErrs []error
+	for _, runID := range runIDs {
 		if err := r.backend.MarkRestoreRequested(ctx, runID); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"mark run %s restore requested: %w", runID, err,
 			))
 		}
 	}
-	for _, runID := range runs {
+	for _, runID := range runIDs {
 		if err := r.backend.StopTaggedSessions(ctx, runID); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"stop tagged sessions for run %s: %w", runID, err,
@@ -265,13 +314,13 @@ func (r *RestoreCoordinator) Restore(
 	}
 
 	for stage := restoreStageSessions; stage <= restoreStageDatabase; stage++ {
-		for _, runID := range runs {
+		for _, runID := range runIDs {
 			group := restoreActionGroup(actions, runID, stage)
 			if len(group) == 0 {
 				continue
 			}
 			if err := r.backend.RestoreActionGroup(ctx, group); err != nil {
-				errs = append(errs, fmt.Errorf(
+				actionErrs = append(actionErrs, fmt.Errorf(
 					"restore run %s stage %s: %w",
 					runID, stage, err,
 				))
@@ -279,14 +328,33 @@ func (r *RestoreCoordinator) Restore(
 		}
 	}
 
-	if err := r.backend.RepairBaseline(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("repair benchmark baseline: %w", err))
+	if restoreActionsContainPlanChange(actions) {
+		if err := r.backend.RepairBaseline(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("repair benchmark baseline: %w", err))
+		}
+	}
+	actionErrorsReconciled := false
+	if len(actionErrs) != 0 {
+		if reconciler, ok := r.backend.(restoreActionReconciliationBackend); ok {
+			if err := reconciler.ReconcileRestoredActions(ctx, actions); err != nil {
+				errs = append(errs, fmt.Errorf(
+					"reconcile restored actions: %w",
+					err,
+				))
+			} else {
+				actionErrorsReconciled = true
+			}
+		}
 	}
 	if err := r.backend.RedetectTopology(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("re-detect topology: %w", err))
 	}
-	if err := r.backend.VerifyRestore(ctx, runs, actions); err != nil {
-		errs = append(errs, fmt.Errorf("verify restored state: %w", err))
+	verifyErr := r.backend.VerifyRestore(ctx, runIDs, actions)
+	if verifyErr != nil {
+		errs = append(errs, actionErrs...)
+		errs = append(errs, fmt.Errorf("verify restored state: %w", verifyErr))
+	} else if !actionErrorsReconciled {
+		errs = append(errs, actionErrs...)
 	}
 
 	outcome := OutcomeSuccess
@@ -311,21 +379,27 @@ func (r *RestoreCoordinator) Restore(
 		errs,
 		r.markTerminalRestoreOutcomes(
 			finalizationCtx,
-			runs,
+			runIDs,
 			persistedOutcome,
 		)...,
 	)
 	cancelFinalization()
+	afterSuccessAttempted := false
 	if len(errs) == 0 && request.afterSuccess != nil {
-		if err := request.afterSuccess(ctx); err != nil {
+		afterSuccessAttempted = true
+		if err := request.afterSuccess(ctx, lock); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"complete restore-protected operation: %w",
 				err,
 			))
 		}
 	}
-	if err := lock.Release(); err != nil {
-		errs = append(errs, fmt.Errorf("release restore mutex: %w", err))
+	releaseErr := lock.Release()
+	if releaseErr != nil {
+		errs = append(
+			errs,
+			fmt.Errorf("release restore mutex: %w", releaseErr),
+		)
 	}
 
 	err = errors.Join(errs...)
@@ -333,12 +407,25 @@ func (r *RestoreCoordinator) Restore(
 		outcome = OutcomeRestoreFailed
 	}
 	return RestoreSummary{
-		RunIDs:         runs,
-		PlannedActions: actions,
-		Outcome:        outcome,
-		Failed:         err != nil,
-		Err:            err,
+		Runs:                  runs,
+		RunIDs:                runIDs,
+		PlannedActions:        actions,
+		DiscoveryComplete:     true,
+		RestoreLockReleased:   releaseErr == nil,
+		AfterSuccessAttempted: afterSuccessAttempted,
+		Outcome:               outcome,
+		Failed:                err != nil,
+		Err:                   err,
 	}
+}
+
+func restoreActionsContainPlanChange(actions []Action) bool {
+	for _, action := range actions {
+		if isPlanChangeCode(action.ScenarioCode) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RestoreCoordinator) markTerminalRestoreOutcomes(
@@ -402,12 +489,13 @@ func successfulRestoreRunOutcome(request RestoreRequest) Outcome {
 }
 
 func failedRestoreSummary(
-	runs []string,
+	runs []RestoreRun,
 	actions []Action,
 	err error,
 ) RestoreSummary {
 	return RestoreSummary{
-		RunIDs:         runs,
+		Runs:           runs,
+		RunIDs:         restoreRunIDs(runs),
 		PlannedActions: actions,
 		Outcome:        OutcomeRestoreFailed,
 		Failed:         true,
@@ -449,7 +537,7 @@ func (stage restoreStage) String() string {
 func prepareRestorePlan(
 	discovery RestoreDiscovery,
 	requestedRunID string,
-) ([]string, []Action, error) {
+) ([]RestoreRun, []Action, error) {
 	runByID := make(map[string]RestoreRun)
 	for _, run := range discovery.Runs {
 		run.RunID = strings.TrimSpace(run.RunID)
@@ -491,10 +579,8 @@ func prepareRestorePlan(
 		}
 		return runs[i].RunID > runs[j].RunID
 	})
-	runIDs := make([]string, len(runs))
 	runOrder := make(map[string]int, len(runs))
 	for index, run := range runs {
-		runIDs[index] = run.RunID
 		runOrder[run.RunID] = index
 	}
 	sort.SliceStable(actions, func(i, j int) bool {
@@ -517,7 +603,15 @@ func prepareRestorePlan(
 		}
 		return actions[i].Kind < actions[j].Kind
 	})
-	return runIDs, actions, err
+	return runs, actions, err
+}
+
+func restoreRunIDs(runs []RestoreRun) []string {
+	ids := make([]string, len(runs))
+	for index, run := range runs {
+		ids[index] = run.RunID
+	}
+	return ids
 }
 
 type restoreActionIdentity struct {
@@ -1089,21 +1183,15 @@ func restoreActionOrder(action Action) (restoreStage, int) {
 	case ActionNodeRole:
 		return restoreStageConfiguration, 1
 	case ActionSQLMutation, ActionDataBaseline:
-		if isPlanStatisticsAnalyzeRestore(action) {
-			return restoreStageDatabase, 1
+		if statement, ok := sqlStatementFromActionPayload(action.Inverse); ok {
+			fields := strings.Fields(statement)
+			if len(fields) > 0 && strings.EqualFold(fields[0], "ANALYZE") {
+				return restoreStageDatabase, 1
+			}
 		}
 		return restoreStageDatabase, 0
 	default:
 		return restoreStageDatabase, 1
-	}
-}
-
-func isPlanStatisticsAnalyzeRestore(action Action) bool {
-	switch action.ScenarioCode {
-	case 601, 603, 604:
-		return strings.HasSuffix(action.Target, " analyze")
-	default:
-		return false
 	}
 }
 

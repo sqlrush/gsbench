@@ -48,6 +48,32 @@ type durationScenario struct {
 	rampDelay time.Duration
 }
 
+type fixedWorkerDurationScenario struct {
+	fakeScenario
+	rampDelay       time.Duration
+	holdStartedAt   time.Time
+	holdEndedAt     time.Time
+	holdHadDeadline bool
+}
+
+type executionReportingScenario struct {
+	fakeScenario
+	snapshot WorkerSnapshot
+}
+
+type runtimeEvidenceScenario struct {
+	fakeScenario
+	evidence []Evidence
+}
+
+func (s *runtimeEvidenceScenario) RuntimeEvidence() []Evidence {
+	return s.evidence
+}
+
+func (s *executionReportingScenario) ExecutionSnapshot() WorkerSnapshot {
+	return s.snapshot
+}
+
 type deadlineAtRampScenario struct {
 	fakeScenario
 	expiredAtRamp bool
@@ -66,12 +92,36 @@ type testCodeScenario struct {
 
 func (s testCodeScenario) Code() ScenarioCode { return s.code }
 
+func (s testCodeScenario) OwnsWorkloadDuration() bool {
+	owner, ok := s.Scenario.(workloadDurationOwner)
+	return ok && owner.OwnsWorkloadDuration()
+}
+
+type testCodeExecutionScenario struct {
+	testCodeScenario
+	reporter executionReporter
+}
+
+func (s testCodeExecutionScenario) ExecutionSnapshot() WorkerSnapshot {
+	return s.reporter.ExecutionSnapshot()
+}
+
+type testCodeRuntimeEvidenceScenario struct {
+	testCodeScenario
+	reporter runtimeEvidenceReporter
+}
+
+func (s testCodeRuntimeEvidenceScenario) RuntimeEvidence() []Evidence {
+	return s.reporter.RuntimeEvidence()
+}
+
 func newTestRunner(
 	t *testing.T,
 	runtime *Runtime,
 	scenarios []Scenario,
 ) (*Runner, []ScenarioCode) {
 	t.Helper()
+	runtime.Config.Run.ValidationEnabled = true
 	if !runtime.Environment.Supported {
 		runtime.Environment = Environment{
 			Product:      ProductOpenGauss,
@@ -98,7 +148,18 @@ func newTestRunner(
 			Risk:      RiskA,
 			AppliesTo: []EnvironmentClass{EnvironmentOpenGauss},
 		}
-		candidate := testCodeScenario{Scenario: scenario, code: code}
+		var candidate Scenario = testCodeScenario{Scenario: scenario, code: code}
+		if reporter, ok := scenario.(executionReporter); ok {
+			candidate = testCodeExecutionScenario{
+				testCodeScenario: testCodeScenario{Scenario: scenario, code: code},
+				reporter:         reporter,
+			}
+		} else if reporter, ok := scenario.(runtimeEvidenceReporter); ok {
+			candidate = testCodeRuntimeEvidenceScenario{
+				testCodeScenario: testCodeScenario{Scenario: scenario, code: code},
+				reporter:         reporter,
+			}
+		}
 		factories[code] = func(
 			ScenarioDefinition,
 			Environment,
@@ -152,6 +213,34 @@ func (s *durationScenario) Hold(ctx context.Context, _ *Runtime) error {
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+func (s *fixedWorkerDurationScenario) OwnsWorkloadDuration() bool { return true }
+
+func (s *fixedWorkerDurationScenario) Ramp(
+	ctx context.Context,
+	_ *Runtime,
+) error {
+	if err := s.record(PhaseRamp); err != nil {
+		return err
+	}
+	return waitContext(ctx, s.rampDelay)
+}
+
+func (s *fixedWorkerDurationScenario) Hold(
+	ctx context.Context,
+	rt *Runtime,
+) error {
+	if err := s.record(PhaseHold); err != nil {
+		return err
+	}
+	_, s.holdHadDeadline = ctx.Deadline()
+	s.holdStartedAt = time.Now()
+	if err := waitContext(ctx, rt.Config.Run.Duration); err != nil {
+		return err
+	}
+	s.holdEndedAt = time.Now()
+	return nil
 }
 
 type resourceLifetimeScenario struct {
@@ -291,6 +380,7 @@ func (b *cancellationRejectingRestoreBackend) AcquireRestoreLock(
 func (b *cancellationRejectingRestoreBackend) DiscoverRestore(
 	ctx context.Context,
 	_ string,
+	_ bool,
 ) (RestoreDiscovery, error) {
 	if err := b.checkContext(ctx, "discover"); err != nil {
 		return RestoreDiscovery{}, err
@@ -414,7 +504,7 @@ func (s *resourceLifetimeScenario) Verify(context.Context, *Runtime) (Result, er
 	return Result{Scenario: s.name, Outcome: s.outcome}, nil
 }
 
-func TestRunnerUsesExactLifecycleOrder(t *testing.T) {
+func TestRunnerUsesExactLifecycleOrderWithoutPersistentRestore(t *testing.T) {
 	s := &fakeScenario{name: "one", outcome: OutcomeSuccess}
 	service := &runnerRestoreService{result: RestoreSummary{
 		Outcome: OutcomeSuccess,
@@ -429,8 +519,8 @@ func TestRunnerUsesExactLifecycleOrder(t *testing.T) {
 	if !reflect.DeepEqual(s.phases, want) {
 		t.Fatalf("phases=%v want=%v", s.phases, want)
 	}
-	if len(service.requests) != 1 {
-		t.Fatalf("coordinator calls=%d want=1", len(service.requests))
+	if len(service.requests) != 0 {
+		t.Fatalf("coordinator calls=%d want=0", len(service.requests))
 	}
 	if summary.Outcome != OutcomeSuccess {
 		t.Fatalf("summary=%+v", summary)
@@ -438,32 +528,133 @@ func TestRunnerUsesExactLifecycleOrder(t *testing.T) {
 	if summary.Results[0].StartedAt.IsZero() || summary.Results[0].EndedAt.IsZero() {
 		t.Fatalf("runner timestamps missing: %+v", summary.Results[0])
 	}
+	if summary.Results[0].Restore.State != "manual_recovery" {
+		t.Fatalf("restore evidence=%+v", summary.Results[0].Restore)
+	}
 }
 
-func TestRunnerDoesNotRequireRestoreCoordinator(t *testing.T) {
-	scenario := &fakeScenario{name: "one", outcome: OutcomeSuccess}
-	runtime := &Runtime{}
+func TestRunnerTreatsLegacyValidationFlagAsAdvisory(t *testing.T) {
+	scenario := &fakeScenario{
+		name:    "one",
+		outcome: OutcomeSuccess,
+	}
+	runtime := &Runtime{
+		RunID: "run-1",
+		PlanPreflight: func(context.Context, string, []string) error {
+			return errors.New("plan validation failed")
+		},
+	}
 	runner, codes := newTestRunner(t, runtime, []Scenario{scenario})
-	runtime.RestoreService = nil
-
+	runner.runtime.Config.Run.ValidationEnabled = false
 	summary := runner.Run(context.Background(), codes)
-
-	if summary.Outcome != OutcomeSuccess {
+	if summary.Outcome != OutcomeCompletedWithWarnings {
 		t.Fatalf("summary=%+v", summary)
 	}
-	want := []Phase{
-		PhasePrepare,
-		PhaseRamp,
-		PhaseHold,
-		PhaseVerify,
-		PhaseStop,
-	}
+	want := []Phase{PhasePrepare, PhaseRamp, PhaseHold, PhaseVerify, PhaseStop}
 	if !reflect.DeepEqual(scenario.phases, want) {
 		t.Fatalf("phases=%v want=%v", scenario.phases, want)
 	}
+	assertPrecheckWarning(t, summary.Results[0], "workload_plan")
 }
 
-func TestRunnerStopsAllScenariosThenCallsCoordinatorExactlyOnce(t *testing.T) {
+func TestRunnerVerificationFailureWarnsAndCompletes(t *testing.T) {
+	scenario := &fakeScenario{
+		name:      "one",
+		outcome:   OutcomeFailed,
+		failPhase: PhaseVerify,
+	}
+	summary := runTestScenarios(
+		t,
+		context.Background(),
+		&Runtime{RunID: "run-1"},
+		[]Scenario{scenario},
+	)
+	if summary.Outcome != OutcomeCompletedWithWarnings {
+		t.Fatalf("summary=%+v", summary)
+	}
+	want := []Phase{PhasePrepare, PhaseRamp, PhaseHold, PhaseVerify, PhaseStop}
+	if !reflect.DeepEqual(scenario.phases, want) {
+		t.Fatalf("phases=%v want=%v", scenario.phases, want)
+	}
+	assertPrecheckWarning(t, summary.Results[0], "runtime_verification")
+}
+
+func TestRunnerFailsOnExecutionErrorsWhenValidationDisabled(t *testing.T) {
+	scenario := &executionReportingScenario{
+		fakeScenario: fakeScenario{name: "one", outcome: OutcomeSuccess},
+		snapshot: WorkerSnapshot{
+			Operations: 7,
+			Errors:     2,
+			FirstError: "sentinel workload error",
+		},
+	}
+	runtime := &Runtime{RunID: "run-1"}
+	runner, codes := newTestRunner(t, runtime, []Scenario{scenario})
+	runner.runtime.Config.Run.ValidationEnabled = false
+	summary := runner.Run(context.Background(), codes)
+	if summary.Outcome != OutcomeFailed {
+		t.Fatalf("summary=%+v", summary)
+	}
+	result := summary.Results[0]
+	if !strings.Contains(result.Message, "sentinel workload error") {
+		t.Fatalf("result=%+v", result)
+	}
+	if len(result.Evidence) < 2 || result.Evidence[0].Metric != "operations" ||
+		result.Evidence[1].Metric != "errors" {
+		t.Fatalf("execution evidence=%+v", result.Evidence)
+	}
+}
+
+func TestRunnerVerifiesCleanExecutionWhenLegacyValidationFlagIsDisabled(t *testing.T) {
+	scenario := &executionReportingScenario{
+		fakeScenario: fakeScenario{name: "one", outcome: OutcomeSuccess},
+		snapshot:     WorkerSnapshot{Operations: 7},
+	}
+	runtime := &Runtime{RunID: "run-1"}
+	runner, codes := newTestRunner(t, runtime, []Scenario{scenario})
+	runner.runtime.Config.Run.ValidationEnabled = false
+	summary := runner.Run(context.Background(), codes)
+	if summary.Outcome != OutcomeSuccess {
+		t.Fatalf("summary=%+v", summary)
+	}
+	result := summary.Results[0]
+	if len(result.Evidence) != 2 || result.Evidence[0].Metric != "operations" ||
+		result.Evidence[1].Metric != "errors" {
+		t.Fatalf("execution evidence=%+v", result.Evidence)
+	}
+}
+
+func TestRunnerKeepsRuntimeMeasurementsRegardlessOfLegacyValidationFlag(t *testing.T) {
+	for _, validationEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validation_%t", validationEnabled), func(t *testing.T) {
+			scenario := &runtimeEvidenceScenario{
+				fakeScenario: fakeScenario{name: "one", outcome: OutcomeSuccess},
+				evidence: []Evidence{{
+					Metric: "cpu_percent", Target: 95, Actual: 94, Available: true,
+				}},
+			}
+			runtime := &Runtime{RunID: "run-1"}
+			runner, codes := newTestRunner(t, runtime, []Scenario{scenario})
+			runner.runtime.Config.Run.ValidationEnabled = validationEnabled
+			summary := runner.Run(context.Background(), codes)
+			if summary.Outcome != OutcomeSuccess {
+				t.Fatalf("summary=%+v", summary)
+			}
+			var found bool
+			for _, evidence := range summary.Results[0].Evidence {
+				if evidence.Metric == "cpu_percent" && evidence.Target == 95 &&
+					evidence.Actual == 94 && evidence.Available {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("runtime measurements were discarded: %+v", summary.Results[0])
+			}
+		})
+	}
+}
+
+func TestRunnerStopsAllScenariosWithoutCallingCoordinator(t *testing.T) {
 	first := &fakeScenario{name: "one", outcome: OutcomeSuccess}
 	second := &fakeScenario{name: "two", outcome: OutcomeSuccess}
 	service := &runnerRestoreService{result: RestoreSummary{
@@ -486,9 +677,7 @@ func TestRunnerStopsAllScenariosThenCallsCoordinatorExactlyOnce(t *testing.T) {
 	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	if len(service.requests) != 1 ||
-		service.requests[0].RunID != "run-1" ||
-		service.requests[0].completedOutcome != OutcomeSuccess {
+	if len(service.requests) != 0 {
 		t.Fatalf("restore requests=%+v", service.requests)
 	}
 	for _, scenario := range []*fakeScenario{first, second} {
@@ -587,7 +776,7 @@ func TestRunnerCompletionAndExternalRestoreRaceExecutesInverseOnce(
 	}
 }
 
-func TestRunnerUsesBoundedRestoreContextAfterWorkloadCancellation(
+func TestRunnerCancellationStopsOwnedResourcesWithoutPersistentRestore(
 	t *testing.T,
 ) {
 	const (
@@ -684,7 +873,7 @@ func TestRunnerUsesBoundedRestoreContextAfterWorkloadCancellation(
 		)
 	}
 	if summary.Results[0].Restore.Failed ||
-		summary.Results[0].Restore.State != "restored" {
+		summary.Results[0].Restore.State != "manual_recovery" {
 		t.Fatalf("restore evidence=%+v", summary.Results[0].Restore)
 	}
 	backend.mu.Lock()
@@ -694,11 +883,11 @@ func TestRunnerUsesBoundedRestoreContextAfterWorkloadCancellation(
 	unboundedContexts := backend.unboundedContexts
 	verificationPassed := backend.verificationPassed
 	backend.mu.Unlock()
-	if coordinatorCalls != 1 ||
+	if coordinatorCalls != 0 ||
 		canceledContexts != 0 ||
 		missingValues != 0 ||
 		unboundedContexts != 0 ||
-		!verificationPassed {
+		verificationPassed {
 		t.Fatalf(
 			"coordinator calls=%d canceled=%d missing_values=%d "+
 				"unbounded=%d verified=%v events=%v",
@@ -710,7 +899,7 @@ func TestRunnerUsesBoundedRestoreContextAfterWorkloadCancellation(
 			events.snapshot(),
 		)
 	}
-	if inverseCalls != 1 || len(executor.verifyActions) != 1 {
+	if inverseCalls != 0 || len(executor.verifyActions) != 0 {
 		t.Fatalf(
 			"inverse calls=%d action verifications=%d",
 			inverseCalls,
@@ -721,33 +910,26 @@ func TestRunnerUsesBoundedRestoreContextAfterWorkloadCancellation(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pending) != 0 {
-		t.Fatalf("pending actions after restore=%+v", pending)
+	if len(pending) != 1 {
+		t.Fatalf("pending actions must remain visible=%+v", pending)
 	}
 	gotEvents := events.snapshot()
-	if len(gotEvents) < 3 {
+	if len(gotEvents) < 2 {
 		t.Fatalf("events=%v", gotEvents)
 	}
-	coordinatorIndex := -1
-	stopsBeforeCoordinator := map[string]bool{}
-	for index, event := range gotEvents {
-		if event == "coordinator" {
-			coordinatorIndex = index
-			break
-		}
-		stopsBeforeCoordinator[event] = true
+	stopped := map[string]bool{}
+	for _, event := range gotEvents {
+		stopped[event] = true
 	}
-	if coordinatorIndex < 2 ||
-		!stopsBeforeCoordinator["stop:first"] ||
-		!stopsBeforeCoordinator["stop:second"] {
+	if !stopped["stop:first"] || !stopped["stop:second"] {
 		t.Fatalf(
-			"not every scenario stopped before coordinator: %v",
+			"not every scenario stopped: %v",
 			gotEvents,
 		)
 	}
 	phaseMu.Lock()
 	defer phaseMu.Unlock()
-	if restorePhaseContexts != 4 ||
+	if restorePhaseContexts != 0 ||
 		canceledRestorePhaseContexts != 0 ||
 		missingRestorePhaseValues != 0 {
 		t.Fatalf(
@@ -759,7 +941,7 @@ func TestRunnerUsesBoundedRestoreContextAfterWorkloadCancellation(
 	}
 }
 
-func TestRunnerCallsCoordinatorAfterRampFailure(t *testing.T) {
+func TestRunnerDoesNotCallCoordinatorAfterRampFailure(t *testing.T) {
 	s := &fakeScenario{name: "one", failPhase: PhaseRamp, outcome: OutcomeSuccess}
 	service := &runnerRestoreService{result: RestoreSummary{
 		Outcome: OutcomeSuccess,
@@ -774,22 +956,37 @@ func TestRunnerCallsCoordinatorAfterRampFailure(t *testing.T) {
 	if !reflect.DeepEqual(s.phases, want) {
 		t.Fatalf("phases=%v want=%v", s.phases, want)
 	}
-	if len(service.requests) != 1 {
-		t.Fatalf("coordinator calls=%d want=1", len(service.requests))
-	}
-	if service.requests[0].completedOutcome != OutcomeFailed {
-		t.Fatalf(
-			"coordinator completion outcome=%s want=%s",
-			service.requests[0].completedOutcome,
-			OutcomeFailed,
-		)
+	if len(service.requests) != 0 {
+		t.Fatalf("coordinator calls=%d want=0", len(service.requests))
 	}
 	if summary.Outcome != OutcomeFailed {
 		t.Fatalf("summary=%+v", summary)
 	}
 }
 
-func TestRunnerPassesDegradedOutcomeToCoordinator(t *testing.T) {
+func TestRunnerTargetFailureDoesNotCancelOtherScenario(t *testing.T) {
+	failed := &fakeScenario{
+		name: "pool-target", failPhase: PhaseRamp, outcome: OutcomeSuccess,
+	}
+	other := &fakeScenario{name: "other", outcome: OutcomeSuccess}
+	summary := runTestScenarios(
+		t,
+		context.Background(),
+		&Runtime{RunID: "run-1"},
+		[]Scenario{failed, other},
+	)
+	if summary.Outcome != OutcomeFailed {
+		t.Fatalf("summary=%+v", summary)
+	}
+	want := []Phase{
+		PhasePrepare, PhaseRamp, PhaseHold, PhaseVerify, PhaseStop,
+	}
+	if !reflect.DeepEqual(other.phases, want) {
+		t.Fatalf("other phases=%v want=%v", other.phases, want)
+	}
+}
+
+func TestRunnerDoesNotPassAdvisoryOutcomeToCoordinator(t *testing.T) {
 	scenario := &fakeScenario{name: "one", outcome: OutcomeDegraded}
 	service := &runnerRestoreService{result: RestoreSummary{
 		Outcome: OutcomeSuccess,
@@ -802,11 +999,10 @@ func TestRunnerPassesDegradedOutcomeToCoordinator(t *testing.T) {
 		[]Scenario{scenario},
 	)
 
-	if summary.Outcome != OutcomeDegraded {
+	if summary.Outcome != OutcomeCompletedWithWarnings {
 		t.Fatalf("summary=%+v", summary)
 	}
-	if len(service.requests) != 1 ||
-		service.requests[0].completedOutcome != OutcomeDegraded {
+	if len(service.requests) != 0 {
 		t.Fatalf("restore requests=%+v", service.requests)
 	}
 }
@@ -822,20 +1018,20 @@ func TestRunnerAggregatesWorstOutcome(t *testing.T) {
 		&Runtime{},
 		scenarios,
 	)
-	if summary.Outcome != OutcomeDegraded {
+	if summary.Outcome != OutcomeCompletedWithWarnings {
 		t.Fatalf("summary=%+v", summary)
 	}
 }
 
-func TestRunnerAggregatesNewOutcomeStates(t *testing.T) {
+func TestRunnerTreatsVerificationOutcomeStatesAsAdvisory(t *testing.T) {
 	tests := []struct {
 		name     string
 		outcomes []Outcome
 		want     Outcome
 	}{
-		{"not applicable does not fail a run", []Outcome{OutcomeSuccess, OutcomeNotApplicable}, OutcomeSuccess},
-		{"not implemented is returned", []Outcome{OutcomeNotApplicable, OutcomeNotImplemented}, OutcomeNotImplemented},
-		{"restore failure is worst", []Outcome{OutcomeFailed, OutcomeRestoreFailed}, OutcomeRestoreFailed},
+		{"not applicable becomes advisory", []Outcome{OutcomeSuccess, OutcomeNotApplicable}, OutcomeCompletedWithWarnings},
+		{"not implemented becomes advisory", []Outcome{OutcomeNotApplicable, OutcomeNotImplemented}, OutcomeCompletedWithWarnings},
+		{"reported restore failure becomes advisory", []Outcome{OutcomeFailed, OutcomeRestoreFailed}, OutcomeCompletedWithWarnings},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -884,6 +1080,34 @@ func TestRunnerDurationIncludesRampAndHold(t *testing.T) {
 	want := []Phase{PhasePrepare, PhaseRamp, PhaseHold, PhaseVerify, PhaseStop}
 	if !reflect.DeepEqual(s.phases, want) {
 		t.Fatalf("phases=%v want=%v", s.phases, want)
+	}
+	if summary.Outcome != OutcomeSuccess {
+		t.Fatalf("summary=%+v", summary)
+	}
+}
+
+func TestRunnerFixedWorkerDurationStartsAfterRampReadiness(t *testing.T) {
+	s := &fixedWorkerDurationScenario{
+		fakeScenario: fakeScenario{name: "tp_cpu", outcome: OutcomeSuccess},
+		rampDelay:    30 * time.Millisecond,
+	}
+	runtime := &Runtime{Config: BenchConfig{
+		Run:    RunConfig{Duration: 80 * time.Millisecond},
+		Safety: SafetyConfig{QueryTimeout: 100 * time.Millisecond},
+	}}
+	started := time.Now()
+	summary := runTestScenarios(t, context.Background(), runtime, []Scenario{s})
+	elapsed := time.Since(started)
+	holdElapsed := s.holdEndedAt.Sub(s.holdStartedAt)
+
+	if elapsed < 100*time.Millisecond || elapsed > 300*time.Millisecond {
+		t.Fatalf("elapsed=%s, want ramp readiness plus full pressure duration", elapsed)
+	}
+	if holdElapsed < 75*time.Millisecond || holdElapsed > 200*time.Millisecond {
+		t.Fatalf("hold elapsed=%s, want full fixed-worker duration", holdElapsed)
+	}
+	if s.holdHadDeadline {
+		t.Fatal("fixed-worker Hold inherited the Runner ramp+hold deadline")
 	}
 	if summary.Outcome != OutcomeSuccess {
 		t.Fatalf("summary=%+v", summary)
@@ -975,7 +1199,7 @@ func TestRunnerPreflightsPlansBeforePrepare(t *testing.T) {
 	}
 }
 
-func TestRunnerPlanPreflightFailureSkipsPrepareButCallsCoordinator(t *testing.T) {
+func TestRunnerPlanPreflightFailureWarnsAndContinues(t *testing.T) {
 	scenario := &fakeScenario{name: "tp_cpu", outcome: OutcomeSuccess}
 	service := &runnerRestoreService{result: RestoreSummary{
 		Outcome: OutcomeSuccess,
@@ -997,14 +1221,16 @@ func TestRunnerPlanPreflightFailureSkipsPrepareButCallsCoordinator(t *testing.T)
 		runtime,
 		[]Scenario{scenario},
 	)
-	if summary.Outcome != OutcomeFailed || !strings.Contains(summary.Results[0].Message, "plan unavailable") {
+	if summary.Outcome != OutcomeCompletedWithWarnings {
 		t.Fatalf("summary=%+v", summary)
 	}
-	if !reflect.DeepEqual(scenario.phases, []Phase{PhaseStop}) {
+	want := []Phase{PhasePrepare, PhaseRamp, PhaseHold, PhaseVerify, PhaseStop}
+	if !reflect.DeepEqual(scenario.phases, want) {
 		t.Fatalf("phases=%v", scenario.phases)
 	}
-	if len(service.requests) != 1 {
-		t.Fatalf("coordinator calls=%d want=1", len(service.requests))
+	assertPrecheckWarning(t, summary.Results[0], "workload_plan")
+	if len(service.requests) != 0 {
+		t.Fatalf("coordinator calls=%d want=0", len(service.requests))
 	}
 }
 
@@ -1031,7 +1257,7 @@ func TestRunnerDeadlineStillStopsAndRestoresPlanWorkload(t *testing.T) {
 	}
 }
 
-func TestRunnerReturnsNotApplicableBeforeFactory(t *testing.T) {
+func TestRunnerInapplicableEnvironmentWarnsAndContinues(t *testing.T) {
 	catalog, err := NewScenarioCatalog([]ScenarioDefinition{{
 		Code:      721,
 		Name:      "cluster_data_skew",
@@ -1043,10 +1269,11 @@ func TestRunnerReturnsNotApplicableBeforeFactory(t *testing.T) {
 		t.Fatal(err)
 	}
 	factoryCalled := false
+	scenario := &fakeScenario{name: "cluster_data_skew", outcome: OutcomeSuccess}
 	factories := map[ScenarioCode]ScenarioFactory{
 		721: func(ScenarioDefinition, Environment) (Scenario, error) {
 			factoryCalled = true
-			return nil, errors.New("factory must not be called")
+			return testCodeScenario{Scenario: scenario, code: 721}, nil
 		},
 	}
 	runner := NewRunner(
@@ -1061,12 +1288,17 @@ func TestRunnerReturnsNotApplicableBeforeFactory(t *testing.T) {
 
 	got := runner.Run(context.Background(), []ScenarioCode{721})
 
-	if got.Results[0].Outcome != OutcomeNotApplicable {
+	if got.Results[0].Outcome != OutcomeCompletedWithWarnings {
 		t.Fatalf("result=%+v", got.Results[0])
 	}
-	if factoryCalled {
-		t.Fatal("factory was called for an inapplicable environment")
+	if !factoryCalled {
+		t.Fatal("factory was not called for an inapplicable environment")
 	}
+	want := []Phase{PhasePrepare, PhaseRamp, PhaseHold, PhaseVerify, PhaseStop}
+	if !reflect.DeepEqual(scenario.phases, want) {
+		t.Fatalf("phases=%v want=%v", scenario.phases, want)
+	}
+	assertPrecheckWarning(t, got.Results[0], "environment_applicability")
 }
 
 func TestRunnerReturnsNotImplementedWithCatalogIdentityForMissingFactory(
@@ -1255,6 +1487,7 @@ func TestRunnerPreflightOrderBeforePrepare(t *testing.T) {
 	}}
 	runtime := &Runtime{
 		Config: BenchConfig{
+			Run:  RunConfig{ValidationEnabled: true},
 			Data: DataConfig{Schema: "gsbench"},
 		},
 		Environment: Environment{
@@ -1306,7 +1539,7 @@ func TestRunnerPreflightOrderBeforePrepare(t *testing.T) {
 	if got.Outcome != OutcomeSuccess {
 		t.Fatalf("summary=%+v", got)
 	}
-	want := []string{"risk", "restore", "factory", "plan", "prepare"}
+	want := []string{"risk", "factory", "plan", "prepare"}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("events=%v want=%v", events, want)
 	}
@@ -1315,7 +1548,7 @@ func TestRunnerPreflightOrderBeforePrepare(t *testing.T) {
 	}
 }
 
-func TestRunnerMissingRequirementsStopsBeforeRiskAndFactory(t *testing.T) {
+func TestRunnerMissingRequirementsWarnsAndContinues(t *testing.T) {
 	catalog, err := NewScenarioCatalog([]ScenarioDefinition{{
 		Code:      402,
 		Name:      "thread_pool",
@@ -1329,6 +1562,7 @@ func TestRunnerMissingRequirementsStopsBeforeRiskAndFactory(t *testing.T) {
 	}
 	riskCalled := false
 	factoryCalled := false
+	scenario := &fakeScenario{name: "thread_pool", outcome: OutcomeSuccess}
 	got := NewRunner(
 		&Runtime{
 			Environment: Environment{
@@ -1350,25 +1584,35 @@ func TestRunnerMissingRequirementsStopsBeforeRiskAndFactory(t *testing.T) {
 				Environment,
 			) (Scenario, error) {
 				factoryCalled = true
-				return nil, errors.New("must not run")
+				return testCodeScenario{Scenario: scenario, code: 402}, nil
 			},
 		},
 	).Run(context.Background(), []ScenarioCode{402})
 
-	if got.Results[0].Outcome != OutcomeFailed ||
-		!strings.Contains(
-			got.Results[0].Message,
-			string(RequirementThreadPool),
-		) {
+	if got.Results[0].Outcome != OutcomeCompletedWithWarnings {
 		t.Fatalf("result=%+v", got.Results[0])
 	}
-	if riskCalled || factoryCalled {
+	if !riskCalled || !factoryCalled {
 		t.Fatalf(
 			"risk_called=%v factory_called=%v",
 			riskCalled,
 			factoryCalled,
 		)
 	}
+	assertPrecheckWarning(t, got.Results[0], "requirements")
+}
+
+func assertPrecheckWarning(t *testing.T, result Result, check string) {
+	t.Helper()
+	for _, evidence := range result.Evidence {
+		if evidence.Metric != "precheck_warning" {
+			continue
+		}
+		if actual, ok := evidence.Details["check"].(string); ok && actual == check {
+			return
+		}
+	}
+	t.Fatalf("missing precheck warning %q in %+v", check, result.Evidence)
 }
 
 func TestRunnerPopulatesCatalogEnvironmentAndRestoreEvidence(t *testing.T) {
@@ -1405,6 +1649,7 @@ func TestRunnerPopulatesCatalogEnvironmentAndRestoreEvidence(t *testing.T) {
 	}
 	runtime := &Runtime{
 		RunID: "run-1", Environment: environment,
+		Config:         BenchConfig{Run: RunConfig{ValidationEnabled: true}},
 		RestoreService: service,
 	}
 
@@ -1425,7 +1670,7 @@ func TestRunnerPopulatesCatalogEnvironmentAndRestoreEvidence(t *testing.T) {
 	).Run(context.Background(), []ScenarioCode{101})
 
 	result := got.Results[0]
-	if got.Outcome != OutcomeDegraded ||
+	if got.Outcome != OutcomeCompletedWithWarnings ||
 		result.ScenarioCode != 101 ||
 		result.Scenario != "tp_cpu" ||
 		result.Category != CategoryCPU ||
@@ -1445,11 +1690,10 @@ func TestRunnerPopulatesCatalogEnvironmentAndRestoreEvidence(t *testing.T) {
 		result.Targets[0].Port != 5432 {
 		t.Fatalf("targets=%+v", result.Targets)
 	}
-	if result.Restore.State != "restored" ||
-		result.Restore.Outcome != OutcomeSuccess ||
-		result.Restore.PlannedActions != 2 ||
-		len(result.Restore.RunIDs) != 1 ||
-		result.Restore.RunIDs[0] != "run-1" ||
+	if result.Restore.State != "manual_recovery" ||
+		result.Restore.Outcome != "" ||
+		result.Restore.PlannedActions != 0 ||
+		len(result.Restore.RunIDs) != 0 ||
 		result.Restore.Failed {
 		t.Fatalf("restore=%+v", result.Restore)
 	}
@@ -1459,7 +1703,7 @@ func TestRunnerPopulatesCatalogEnvironmentAndRestoreEvidence(t *testing.T) {
 	}
 }
 
-func TestRunnerReportsRestoreAndVerifyRestoreAfterEveryScenarioStops(
+func TestRunnerNeverReportsPersistentRestorePhases(
 	t *testing.T,
 ) {
 	first := &fakeScenario{name: "one", outcome: OutcomeSuccess}
@@ -1495,8 +1739,8 @@ func TestRunnerReportsRestoreAndVerifyRestoreAfterEveryScenarioStops(
 
 	got := runner.Run(context.Background(), codes)
 
-	if len(service.requests) != 1 {
-		t.Fatalf("coordinator calls=%d want=1", len(service.requests))
+	if len(service.requests) != 0 {
+		t.Fatalf("coordinator calls=%d want=0", len(service.requests))
 	}
 	for _, scenario := range []*fakeScenario{first, second} {
 		if len(scenario.phases) == 0 ||
@@ -1508,24 +1752,17 @@ func TestRunnerReportsRestoreAndVerifyRestoreAfterEveryScenarioStops(
 			)
 		}
 	}
-	wantReported := []string{
-		"one:restore", "two:restore",
-		"one:verify_restore", "two:verify_restore",
-	}
+	var wantReported []string
 	if !reflect.DeepEqual(reported, wantReported) {
 		t.Fatalf("reported=%v want=%v", reported, wantReported)
 	}
-	if got.Outcome != OutcomeRestoreFailed {
+	if got.Outcome != OutcomeSuccess {
 		t.Fatalf("summary=%+v", got)
 	}
 	for _, result := range got.Results {
-		if result.Outcome != OutcomeRestoreFailed ||
-			result.Restore.State != "restore_failed" ||
-			!result.Restore.Failed ||
-			!strings.Contains(
-				result.Restore.Error,
-				"verification failed",
-			) {
+		if result.Outcome != OutcomeSuccess ||
+			result.Restore.State != "manual_recovery" ||
+			result.Restore.Failed {
 			t.Fatalf("result=%+v", result)
 		}
 	}

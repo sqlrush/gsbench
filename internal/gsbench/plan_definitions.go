@@ -10,10 +10,22 @@ type PlanScenarioDefinition struct {
 }
 
 func PlanScenarioDefinitions(schema string) ([]PlanScenarioDefinition, error) {
-	if !identifierRE.MatchString(schema) {
+	quotedSchema, ok := quoteDatasetSchema(schema)
+	if !ok {
 		return nil, fmt.Errorf("unsafe schema %q", schema)
 	}
-	table := schema + ".plan_data"
+	table := quotedSchema + ".plan_data"
+	pointLookup := func(key int) string {
+		return fmt.Sprintf(
+			"SELECT id,payload FROM %s WHERE lookup_key=%d",
+			table, key,
+		)
+	}
+	pointLookups := []string{
+		pointLookup(1),
+		pointLookup(500_000),
+		pointLookup(1_000_000),
+	}
 	rangeQueries := func(column string, widths ...int) []string {
 		out := make([]string, 0, len(widths))
 		for _, width := range widths {
@@ -27,41 +39,30 @@ func PlanScenarioDefinitions(schema string) ([]PlanScenarioDefinition, error) {
 	return []PlanScenarioDefinition{
 		{
 			Code: 601, Name: "planchange_stats_target",
-			Candidates: []string{
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (1,2,3)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (1,2,4)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (1,3,4)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (2,3,4)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (1,2)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (1,3)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (1,4)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (2,3)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (2,4)", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_target_key IN (3,4)", table),
-			},
-			ExpectedBaselineToken: "Seq Scan",
+			Candidates:            append([]string(nil), pointLookups...),
+			ExpectedBaselineToken: "plan_data_lookup_idx",
 		},
 		{
-			Code: 602, Name: "planchange_index_unusable",
-			Candidates:            rangeQueries("index_unusable_key", 10_000, 50_000, 200_000),
-			ExpectedBaselineToken: "plan_index_unusable_idx",
+			Code: 602, Name: "planchange_stats_lookup",
+			Candidates:            append([]string(nil), pointLookups...),
+			ExpectedBaselineToken: "plan_data_lookup_idx",
 		},
 		{
 			Code: 603, Name: "planchange_stats_ndistinct",
 			Candidates: []string{
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_ndistinct_key=424242", table),
-				fmt.Sprintf("SELECT count(*),sum(length(payload)) FROM %s WHERE stats_ndistinct_key=777777", table),
+				fmt.Sprintf("SELECT count(*),sum(id) FROM %s WHERE stats_ndistinct_key=424242", table),
+				fmt.Sprintf("SELECT count(*),sum(id) FROM %s WHERE stats_ndistinct_key=777777", table),
 			},
 			ExpectedBaselineToken: "plan_stats_ndistinct_idx",
 		},
 		{
 			Code: 604, Name: "planchange_stats_extended",
 			Candidates: []string{
-				fmt.Sprintf("SELECT count(*),sum(length(p.payload)) FROM %s p JOIN %s q ON p.id=q.id WHERE p.stats_corr_a=1 AND p.stats_corr_b=1 AND p.id BETWEEN 1 AND 50000 AND q.lookup_key BETWEEN 1 AND 50000 AND q.dist_key BETWEEN 2 AND 50001", table, table),
-				fmt.Sprintf("SELECT count(*),sum(length(p.payload)) FROM %s p JOIN %s q ON p.id=q.id WHERE p.stats_corr_a=2 AND p.stats_corr_b=2 AND p.id BETWEEN 1 AND 50000 AND q.lookup_key BETWEEN 1 AND 50000 AND q.dist_key BETWEEN 2 AND 50001", table, table),
-				fmt.Sprintf("SELECT count(*),sum(length(p.payload)) FROM %s p JOIN %s q ON p.id=q.id WHERE p.stats_corr_a=3 AND p.stats_corr_b=3 AND p.id BETWEEN 1 AND 50000 AND q.lookup_key BETWEEN 1 AND 50000 AND q.dist_key BETWEEN 2 AND 50001", table, table),
+				fmt.Sprintf("SELECT count(*),sum(id) FROM %s WHERE stats_corr_a BETWEEN 100 AND 419 AND stats_corr_b BETWEEN 100 AND 419", table),
+				fmt.Sprintf("SELECT count(*),sum(id) FROM %s WHERE stats_corr_a BETWEEN 100 AND 429 AND stats_corr_b BETWEEN 100 AND 429", table),
+				fmt.Sprintf("SELECT count(*),sum(id) FROM %s WHERE stats_corr_a BETWEEN 100 AND 409 AND stats_corr_b BETWEEN 100 AND 409", table),
 			},
-			ExpectedBaselineToken: "Hash Join",
+			ExpectedBaselineToken: "plan_stats_corr_idx",
 		},
 		{
 			Code: 605, Name: "planchange_index_drop",
@@ -80,10 +81,11 @@ func PlanScenarioDefinitions(schema string) ([]PlanScenarioDefinition, error) {
 }
 
 func PlanMutationSet(runID, schema, scenario string) ([]Mutation, error) {
-	if !identifierRE.MatchString(schema) {
+	quotedSchema, ok := quoteDatasetSchema(schema)
+	if !ok {
 		return nil, fmt.Errorf("unsafe schema %q", schema)
 	}
-	table := schema + ".plan_data"
+	table := quotedSchema + ".plan_data"
 	code, ok := planChangeCodeForName(scenario)
 	if !ok {
 		return nil, fmt.Errorf("unknown plan scenario %q", scenario)
@@ -101,30 +103,51 @@ func PlanMutationSet(runID, schema, scenario string) ([]Mutation, error) {
 	}
 	switch scenario {
 	case "planchange_stats_target":
-		verify := `SELECT attstattarget FROM pg_attribute WHERE attrelid='` + table + `'::regclass AND attname='stats_target_key'`
+		definition, ok := planIndexDefinitionByName("plan_data_lookup_idx")
+		if !ok {
+			return nil, fmt.Errorf("canonical plan index plan_data_lookup_idx is unavailable")
+		}
+		createIndex, err := planIndexDDL(schema, definition, false)
+		if err != nil {
+			return nil, err
+		}
+		verifyIndex, err := planIndexDefinitionLookupSQL(schema, definition)
+		if err != nil {
+			return nil, err
+		}
+		index := quotedSchema + "." + definition.Name
+		mutation := base(
+			"index_drop", index,
+			"DROP INDEX IF EXISTS "+index,
+			createIndex,
+			verifyIndex, createIndex,
+		)
+		mutation.SkipInverseWhenRestored = true
+		return []Mutation{mutation}, nil
+	case "planchange_stats_lookup", "planchange_index_unusable":
+		verifyNDistinct := `SELECT count(*) FROM pg_attribute WHERE attrelid='` +
+			table + `'::regclass AND attname='lookup_key' AND ` +
+			`COALESCE(array_to_string(attoptions,','),'') NOT LIKE '%n_distinct=%'`
 		return []Mutation{
 			base(
-				"statistics_target", table+".stats_target_key",
-				"ALTER TABLE "+table+" ALTER COLUMN stats_target_key SET STATISTICS 1",
-				"ALTER TABLE "+table+" ALTER COLUMN stats_target_key SET STATISTICS -1",
-				verify, "-1",
+				"statistics_lookup_ndistinct",
+				table+".lookup_key",
+				"ALTER TABLE "+table+
+					" ALTER COLUMN lookup_key SET (n_distinct=1)",
+				"ALTER TABLE "+table+
+					" ALTER COLUMN lookup_key RESET (n_distinct)",
+				verifyNDistinct,
+				"1",
 			),
 			base(
-				"statistics_target_analyze", table+".stats_target_key analyze",
-				"ANALYZE "+table+"(stats_target_key)",
-				"ANALYZE "+table+"(stats_target_key)",
-				"SELECT 1", "1",
+				"statistics_lookup_analyze",
+				table+".lookup_key analyze",
+				"ANALYZE "+table+"(lookup_key)",
+				"ANALYZE "+table+"(lookup_key)",
+				"SELECT 1",
+				"1",
 			),
 		}, nil
-	case "planchange_index_unusable":
-		index := schema + ".plan_index_unusable_idx"
-		return []Mutation{base(
-			"index_unusable", index,
-			"ALTER INDEX "+index+" UNUSABLE",
-			"ALTER INDEX "+index+" REBUILD",
-			`SELECT count(*) FROM pg_index WHERE indexrelid='`+index+`'::regclass AND indisusable AND indisready AND indisvalid`,
-			"1",
-		)}, nil
 	case "planchange_stats_ndistinct":
 		verifyNDistinct := `SELECT count(*) FROM pg_attribute WHERE attrelid='` + table + `'::regclass AND attname='stats_ndistinct_key' AND (attoptions IS NULL OR NOT attoptions::text LIKE '%n_distinct=%')`
 		verifyTarget := `SELECT attstattarget FROM pg_attribute WHERE attrelid='` + table + `'::regclass AND attname='stats_ndistinct_key'`
@@ -150,6 +173,13 @@ func PlanMutationSet(runID, schema, scenario string) ([]Mutation, error) {
 		}, nil
 	case "planchange_stats_extended":
 		verify := `SELECT count(*) FROM pg_statistic_ext WHERE starelid='` + table + `'::regclass`
+		extended := base(
+			"statistics_extended", table+".(stats_corr_a,stats_corr_b)",
+			"ALTER TABLE "+table+" DELETE STATISTICS ((stats_corr_a,stats_corr_b))",
+			"ALTER TABLE "+table+" ADD STATISTICS ((stats_corr_a,stats_corr_b))",
+			verify, "1",
+		)
+		extended.SkipInverseWhenRestored = true
 		analyze := base(
 			"statistics_extended_analyze", table+".(stats_corr_a,stats_corr_b) analyze",
 			"ANALYZE "+table+"(stats_corr_a,stats_corr_b)",
@@ -162,45 +192,72 @@ func PlanMutationSet(runID, schema, scenario string) ([]Mutation, error) {
 			"RESET default_statistics_target",
 		}
 		return []Mutation{
-			base(
-				"statistics_extended", table+".(stats_corr_a,stats_corr_b)",
-				"ALTER TABLE "+table+" DELETE STATISTICS ((stats_corr_a,stats_corr_b))",
-				"ALTER TABLE "+table+" ADD STATISTICS ((stats_corr_a,stats_corr_b))",
-				verify, "1",
-			),
+			extended,
 			analyze,
 		}, nil
 	case "planchange_index_drop":
-		index := schema + ".plan_index_drop_idx"
-		definition, ok := planDataIndexDefinitionFor("plan_index_drop_idx")
+		definition, ok := planIndexDefinitionByName("plan_index_drop_idx")
 		if !ok {
-			return nil, fmt.Errorf("plan index definition plan_index_drop_idx is unavailable")
+			return nil, fmt.Errorf("canonical plan index plan_index_drop_idx is unavailable")
 		}
-		return []Mutation{base(
+		createIndex, err := planIndexDDL(schema, definition, false)
+		if err != nil {
+			return nil, err
+		}
+		verifyIndex, err := planIndexDefinitionLookupSQL(schema, definition)
+		if err != nil {
+			return nil, err
+		}
+		index := quotedSchema + "." + definition.Name
+		mutation := base(
 			"index_drop", index,
 			"DROP INDEX "+index,
-			"CREATE INDEX plan_index_drop_idx ON "+table+" ("+definition.Columns+")",
-			indexExists("plan_index_drop_idx"), "1",
-		)}, nil
+			createIndex,
+			verifyIndex, createIndex,
+		)
+		mutation.SkipInverseWhenRestored = true
+		return []Mutation{mutation}, nil
 	case "planchange_index_shape":
-		good := schema + ".plan_index_shape_good_idx"
-		bad := schema + ".plan_index_shape_bad_idx"
-		definition, ok := planDataIndexDefinitionFor("plan_index_shape_good_idx")
+		goodDefinition, ok := planIndexDefinitionByName(
+			"plan_index_shape_good_idx",
+		)
 		if !ok {
-			return nil, fmt.Errorf("plan index definition plan_index_shape_good_idx is unavailable")
+			return nil, fmt.Errorf(
+				"canonical plan index plan_index_shape_good_idx is unavailable",
+			)
 		}
+		goodCreate, err := planIndexDDL(schema, goodDefinition, false)
+		if err != nil {
+			return nil, err
+		}
+		verifyGood, err := planIndexDefinitionLookupSQL(schema, goodDefinition)
+		if err != nil {
+			return nil, err
+		}
+		badDefinition := goodDefinition
+		badDefinition.Name = "plan_index_shape_bad_idx"
+		badDefinition.Columns[0], badDefinition.Columns[1] =
+			badDefinition.Columns[1], badDefinition.Columns[0]
+		badCreate, err := planIndexDDL(schema, badDefinition, false)
+		if err != nil {
+			return nil, err
+		}
+		good := quotedSchema + "." + goodDefinition.Name
+		bad := quotedSchema + "." + badDefinition.Name
+		dropGood := base(
+			"index_shape_drop_good", good,
+			"DROP INDEX "+good,
+			goodCreate,
+			verifyGood, goodCreate,
+		)
+		dropGood.SkipInverseWhenRestored = true
 		return []Mutation{
-			base(
-				"index_shape_drop_good", good,
-				"DROP INDEX "+good,
-				"CREATE INDEX plan_index_shape_good_idx ON "+table+" ("+definition.Columns+")",
-				indexExists("plan_index_shape_good_idx"), "1",
-			),
+			dropGood,
 			base(
 				"index_shape_create_bad", bad,
-				"CREATE INDEX plan_index_shape_bad_idx ON "+table+" ("+planIndexShapeBadColumns+")",
+				badCreate,
 				"DROP INDEX IF EXISTS "+bad,
-				indexExists("plan_index_shape_bad_idx"), "0",
+				indexExists(badDefinition.Name), "0",
 			),
 		}, nil
 	}
@@ -212,7 +269,8 @@ func planChangeCodeForName(name string) (ScenarioCode, bool) {
 		code ScenarioCode
 		name string
 	}{
-		{601, "planchange_stats_target"}, {602, "planchange_index_unusable"},
+		{601, "planchange_stats_target"}, {602, "planchange_stats_lookup"},
+		{602, "planchange_index_unusable"},
 		{603, "planchange_stats_ndistinct"}, {604, "planchange_stats_extended"},
 		{605, "planchange_index_drop"}, {606, "planchange_index_shape"},
 	} {

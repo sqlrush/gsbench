@@ -3,12 +3,45 @@ package gsbench
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+type planSessionRestoreDatabase struct {
+	execCalls    []string
+	sessionCalls [][]string
+}
+
+func (d *planSessionRestoreDatabase) Exec(
+	_ context.Context,
+	query string,
+	_ ...any,
+) (sql.Result, error) {
+	d.execCalls = append(d.execCalls, query)
+	return nil, nil
+}
+
+func (*planSessionRestoreDatabase) Scan(
+	context.Context,
+	string,
+	[]any,
+	...any,
+) error {
+	return nil
+}
+
+func (d *planSessionRestoreDatabase) ExecSession(
+	_ context.Context,
+	statements ...string,
+) error {
+	d.sessionCalls = append(
+		d.sessionCalls,
+		append([]string(nil), statements...),
+	)
+	return nil
+}
 
 func TestPlanDefinitionsCoverSixScenariosWithLiteralSQL(t *testing.T) {
 	defs, err := PlanScenarioDefinitions("gsbench")
@@ -16,7 +49,7 @@ func TestPlanDefinitionsCoverSixScenariosWithLiteralSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]bool{
-		"planchange_stats_target": false, "planchange_index_unusable": false,
+		"planchange_stats_target": false, "planchange_stats_lookup": false,
 		"planchange_stats_ndistinct": false, "planchange_stats_extended": false,
 		"planchange_index_drop": false, "planchange_index_shape": false,
 	}
@@ -42,99 +75,9 @@ func TestPlanDefinitionsCoverSixScenariosWithLiteralSQL(t *testing.T) {
 	}
 }
 
-func TestStatsTargetCandidatesUseNonCoveringHeavyHitterCombinations(t *testing.T) {
-	defs, err := PlanScenarioDefinitions("gsbench")
-	if err != nil {
-		t.Fatal(err)
-	}
-	def := defs[0]
-	if def.Code != 601 || def.ExpectedBaselineToken != "Seq Scan" {
-		t.Fatalf("definition=%+v", def)
-	}
-	if len(def.Candidates) != 10 {
-		t.Fatalf("601 candidates=%d want four triples and six pairs", len(def.Candidates))
-	}
-	for _, want := range []string{
-		"stats_target_key IN (1,2,3)",
-		"stats_target_key IN (1,2,4)",
-		"stats_target_key IN (1,3,4)",
-		"stats_target_key IN (2,3,4)",
-		"stats_target_key IN (1,2)",
-		"stats_target_key IN (1,3)",
-		"stats_target_key IN (1,4)",
-		"stats_target_key IN (2,3)",
-		"stats_target_key IN (2,4)",
-		"stats_target_key IN (3,4)",
-	} {
-		found := false
-		for _, query := range def.Candidates {
-			if strings.Contains(query, want) &&
-				strings.Contains(query, "sum(length(payload))") {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("601 candidates have no non-covering combination %q: %v",
-				want, def.Candidates)
-		}
-	}
-}
-
-func TestNDistinctCandidatesRequireHeapPayloadAfterEstimateCollapse(t *testing.T) {
-	defs, err := PlanScenarioDefinitions("gsbench")
-	if err != nil {
-		t.Fatal(err)
-	}
-	def := defs[2]
-	if def.Code != 603 ||
-		def.ExpectedBaselineToken != "plan_stats_ndistinct_idx" {
-		t.Fatalf("definition=%+v", def)
-	}
-	for _, query := range def.Candidates {
-		if !strings.Contains(query, "stats_ndistinct_key=") ||
-			!strings.Contains(query, "sum(length(payload))") {
-			t.Fatalf("603 candidate can remain a covering index scan: %s", query)
-		}
-		if strings.Contains(query, "sum(id)") {
-			t.Fatalf("603 candidate retained covering index aggregate: %s", query)
-		}
-	}
-}
-
-func TestExtendedStatsCandidatesUseBoundedSelfJoin(t *testing.T) {
-	defs, err := PlanScenarioDefinitions("gsbench")
-	if err != nil {
-		t.Fatal(err)
-	}
-	def := defs[3]
-	if def.Code != 604 || def.ExpectedBaselineToken != "Hash Join" {
-		t.Fatalf("definition=%+v", def)
-	}
-	if len(def.Candidates) < 3 {
-		t.Fatalf("604 candidates=%d want at least 3", len(def.Candidates))
-	}
-	for i, query := range def.Candidates {
-		value := i + 1
-		for _, token := range []string{
-			"FROM gsbench.plan_data p JOIN gsbench.plan_data q ON p.id=q.id",
-			fmt.Sprintf("p.stats_corr_a=%d", value),
-			fmt.Sprintf("p.stats_corr_b=%d", value),
-			"p.id BETWEEN 1 AND 50000",
-			"q.lookup_key BETWEEN 1 AND 50000",
-			"q.dist_key BETWEEN 2 AND 50001",
-			"sum(length(p.payload))",
-		} {
-			if !strings.Contains(query, token) {
-				t.Errorf("604 candidate %d missing %q: %s", i, token, query)
-			}
-		}
-	}
-}
-
 func TestPlanchangeDefinitionsUseApprovedIdentities(t *testing.T) {
 	want := map[ScenarioCode]string{
-		601: "planchange_stats_target", 602: "planchange_index_unusable",
+		601: "planchange_stats_target", 602: "planchange_stats_lookup",
 		603: "planchange_stats_ndistinct", 604: "planchange_stats_extended",
 		605: "planchange_index_drop", 606: "planchange_index_shape",
 	}
@@ -149,9 +92,163 @@ func TestPlanchangeDefinitionsUseApprovedIdentities(t *testing.T) {
 	}
 }
 
+func TestPlanchangeStatsLookupReuses601PointTraffic(t *testing.T) {
+	definitions, err := PlanScenarioDefinitions("Bench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var one, two PlanScenarioDefinition
+	for _, definition := range definitions {
+		switch definition.Code {
+		case 601:
+			one = definition
+		case 602:
+			two = definition
+		}
+	}
+	if two.Name != "planchange_stats_lookup" ||
+		!reflect.DeepEqual(two.Candidates, one.Candidates) ||
+		two.ExpectedBaselineToken != "plan_data_lookup_idx" {
+		t.Fatalf("601=%+v 602=%+v", one, two)
+	}
+}
+
+func TestPlanchangeStatsTargetUsesUniquePointLookups(t *testing.T) {
+	definitions, err := PlanScenarioDefinitions("Bench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var definition PlanScenarioDefinition
+	for _, candidate := range definitions {
+		if candidate.Code == 601 {
+			definition = candidate
+			break
+		}
+	}
+	if definition.Code != 601 {
+		t.Fatal("601 definition is unavailable")
+	}
+	if got, want := definition.ExpectedBaselineToken, "plan_data_lookup_idx"; got != want {
+		t.Fatalf("601 baseline token=%q want=%q", got, want)
+	}
+	want := []string{
+		`SELECT id,payload FROM "Bench".plan_data WHERE lookup_key=1`,
+		`SELECT id,payload FROM "Bench".plan_data WHERE lookup_key=500000`,
+		`SELECT id,payload FROM "Bench".plan_data WHERE lookup_key=1000000`,
+	}
+	if !reflect.DeepEqual(definition.Candidates, want) {
+		t.Fatalf("601 candidates=%q want=%q", definition.Candidates, want)
+	}
+	for _, candidate := range definition.Candidates {
+		if strings.Contains(candidate, "stats_target_key") || strings.Contains(candidate, "BETWEEN") || strings.Contains(candidate, "dist_key=") {
+			t.Fatalf("601 must use only point lookup predicates: %q", candidate)
+		}
+	}
+}
+
+func TestPlanchangeStatsTargetDropsAndRecreatesCanonicalUniqueIndex(t *testing.T) {
+	mutations, err := PlanMutationSet("run-1", "Bench", "planchange_stats_target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mutations) != 1 {
+		t.Fatalf("601 mutations=%d want=1: %+v", len(mutations), mutations)
+	}
+	mutation := mutations[0]
+	if got, want := mutation.ForwardSQL, `DROP INDEX IF EXISTS "Bench".plan_data_lookup_idx`; got != want {
+		t.Fatalf("601 forward=%q want=%q", got, want)
+	}
+	wantCreate := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "Bench".plan_data (lookup_key,dist_key)`
+	if got := mutation.InverseSQL; got != wantCreate {
+		t.Fatalf("601 inverse=%q want=%q", got, wantCreate)
+	}
+	if !strings.Contains(mutation.VerifySQL, "pg_get_indexdef") || mutation.VerifyValue != wantCreate {
+		t.Fatalf("601 verification=%q expected=%q", mutation.VerifySQL, mutation.VerifyValue)
+	}
+	if !mutation.SkipInverseWhenRestored {
+		t.Fatal("601 index drop must skip duplicate inverse when baseline is restored")
+	}
+}
+
+func TestPlanchangeStatsLookupOverridesAndRestoresLookupCardinality(
+	t *testing.T,
+) {
+	mutations, err := PlanMutationSet(
+		"run-602",
+		"Bench",
+		"planchange_stats_lookup",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mutations) != 2 {
+		t.Fatalf("mutations=%+v", mutations)
+	}
+	wantForward := []string{
+		`ALTER TABLE "Bench".plan_data ALTER COLUMN lookup_key SET (n_distinct=1)`,
+		`ANALYZE "Bench".plan_data(lookup_key)`,
+	}
+	wantInverse := []string{
+		`ALTER TABLE "Bench".plan_data ALTER COLUMN lookup_key RESET (n_distinct)`,
+		`ANALYZE "Bench".plan_data(lookup_key)`,
+	}
+	for index := range mutations {
+		if mutations[index].ForwardSQL != wantForward[index] ||
+			mutations[index].InverseSQL != wantInverse[index] {
+			t.Fatalf("mutation[%d]=%+v", index, mutations[index])
+		}
+	}
+}
+
+func TestPlanchangeIndexDropRetainsCanonicalBaselineIndex(t *testing.T) {
+	definitions, err := PlanScenarioDefinitions("Bench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, definition := range definitions {
+		if definition.Code != 605 {
+			continue
+		}
+		if got, want := definition.ExpectedBaselineToken, "plan_index_drop_idx"; got != want {
+			t.Fatalf("605 baseline token=%q want=%q", got, want)
+		}
+		return
+	}
+	t.Fatal("605 definition is unavailable")
+}
+
+func TestPlanDefinitionsPreserveMixedCaseSchemaIdentifiers(t *testing.T) {
+	definitions, err := PlanScenarioDefinitions("Bench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, definition := range definitions {
+		for _, candidate := range definition.Candidates {
+			if !strings.Contains(candidate, `"Bench".plan_data`) {
+				t.Fatalf("candidate lost schema case: %s", candidate)
+			}
+		}
+	}
+	mutations, err := PlanMutationSet(
+		"run-1", "Bench", "planchange_index_drop",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(
+		mutations[0].ForwardSQL,
+		`DROP INDEX "Bench".plan_index_drop_idx`,
+	) || !strings.Contains(
+		mutations[0].InverseSQL,
+		`ON "Bench".plan_data`,
+	) {
+		t.Fatalf("mixed-case index mutation=%+v", mutations[0])
+	}
+}
+
 func TestEveryPlanMutationHasInverseAndRestoreVerification(t *testing.T) {
 	for _, name := range []string{
-		"planchange_stats_target", "planchange_index_unusable", "planchange_stats_ndistinct",
+		"planchange_stats_target", "planchange_stats_lookup", "planchange_stats_ndistinct",
 		"planchange_stats_extended", "planchange_index_drop", "planchange_index_shape",
 	} {
 		mutations, err := PlanMutationSet("run-1", "gsbench", name)
@@ -177,39 +274,192 @@ func TestEveryPlanMutationHasInverseAndRestoreVerification(t *testing.T) {
 		!strings.Contains(shape[1].ForwardSQL, "index_shape_tail,index_shape_lead") {
 		t.Fatalf("shape mutations=%+v", shape)
 	}
-	unusable, _ := PlanMutationSet("run-1", "gsbench", "planchange_index_unusable")
-	if !strings.Contains(unusable[0].ForwardSQL, "UNUSABLE") ||
-		!strings.Contains(unusable[0].InverseSQL, "REBUILD") {
-		t.Fatalf("unusable mutation=%+v", unusable)
+	lookup, _ := PlanMutationSet("run-1", "gsbench", "planchange_stats_lookup")
+	if !strings.Contains(lookup[0].ForwardSQL, "lookup_key SET (n_distinct=1)") ||
+		!strings.Contains(lookup[0].InverseSQL, "lookup_key RESET (n_distinct)") {
+		t.Fatalf("lookup statistics mutation=%+v", lookup)
 	}
 }
 
-func TestPlanIndexMutationsPreserveDistributedRoutingColumns(t *testing.T) {
-	drop, err := PlanMutationSet("run-1", "gsbench", "planchange_index_drop")
+func TestNonIdempotentPlanInversesRequireBaselineSkipMarker(t *testing.T) {
+	for _, test := range []struct {
+		scenario string
+		kind     string
+	}{
+		{"planchange_stats_target", "index_drop"},
+		{"planchange_stats_extended", "statistics_extended"},
+		{"planchange_index_drop", "index_drop"},
+		{"planchange_index_shape", "index_shape_drop_good"},
+	} {
+		mutations, err := PlanMutationSet("run-1", "gsbench", test.scenario)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, mutation := range mutations {
+			if mutation.Kind != test.kind {
+				continue
+			}
+			found = true
+			if !mutation.SkipInverseWhenRestored {
+				t.Fatalf("%s %s missing skip marker", test.scenario, test.kind)
+			}
+			action := SQLAction(mutation)
+			if !actionSkipsPlannedInverseWhenRestored(action) {
+				t.Fatalf("%s %s marker missing from journal action", test.scenario, test.kind)
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing mutation %s", test.scenario, test.kind)
+		}
+	}
+}
+
+func TestIndexPlanMutationsUseCompleteCanonicalDefinitions(t *testing.T) {
+	drop, err := PlanMutationSet(
+		"run-1", "gsbench", "planchange_index_drop",
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := drop[0].InverseSQL; got !=
-		"CREATE INDEX plan_index_drop_idx ON gsbench.plan_data (index_drop_key,dist_key,id)" {
-		t.Fatalf("605 inverse index shape=%q", got)
+	if got, want := compactPlanDDL(drop[0].InverseSQL), compactPlanDDL(
+		"CREATE INDEX plan_index_drop_idx ON gsbench.plan_data (index_drop_key,dist_key,id)",
+	); got != want {
+		t.Fatalf("605 inverse=%q want=%q", drop[0].InverseSQL, want)
+	}
+	if !strings.Contains(drop[0].VerifySQL, "pg_get_indexdef") ||
+		compactPlanDDL(drop[0].VerifyValue) != compactPlanDDL(drop[0].InverseSQL) {
+		t.Fatalf(
+			"605 restore verification does not inspect the canonical index shape: sql=%q expected=%q",
+			drop[0].VerifySQL,
+			drop[0].VerifyValue,
+		)
 	}
 
-	shape, err := PlanMutationSet("run-1", "gsbench", "planchange_index_shape")
+	shape, err := PlanMutationSet(
+		"run-1", "gsbench", "planchange_index_shape",
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := shape[0].InverseSQL; got !=
-		"CREATE INDEX plan_index_shape_good_idx ON gsbench.plan_data (index_shape_lead,index_shape_tail,dist_key,id)" {
-		t.Fatalf("606 inverse good-index shape=%q", got)
+	if got, want := compactPlanDDL(shape[0].InverseSQL), compactPlanDDL(
+		"CREATE INDEX plan_index_shape_good_idx ON gsbench.plan_data (index_shape_lead,index_shape_tail,dist_key,id)",
+	); got != want {
+		t.Fatalf("606 good inverse=%q want=%q", shape[0].InverseSQL, want)
 	}
-	if got := shape[1].ForwardSQL; got !=
-		"CREATE INDEX plan_index_shape_bad_idx ON gsbench.plan_data (index_shape_tail,index_shape_lead,dist_key,id)" {
-		t.Fatalf("606 forward bad-index shape=%q", got)
+	if !strings.Contains(shape[0].VerifySQL, "pg_get_indexdef") ||
+		compactPlanDDL(shape[0].VerifyValue) != compactPlanDDL(shape[0].InverseSQL) {
+		t.Fatalf(
+			"606 restore verification does not inspect the canonical index shape: sql=%q expected=%q",
+			shape[0].VerifySQL,
+			shape[0].VerifyValue,
+		)
 	}
+	if got, want := compactPlanDDL(shape[1].ForwardSQL), compactPlanDDL(
+		"CREATE INDEX plan_index_shape_bad_idx ON gsbench.plan_data (index_shape_tail,index_shape_lead,dist_key,id)",
+	); got != want {
+		t.Fatalf("606 bad forward=%q want=%q", shape[1].ForwardSQL, want)
+	}
+}
+
+type planStatisticsRestoreDatabase struct {
+	events []string
+}
+
+func (d *planStatisticsRestoreDatabase) Exec(
+	_ context.Context,
+	query string,
+	_ ...any,
+) (sql.Result, error) {
+	d.events = append(d.events, query)
+	return nil, nil
+}
+
+func (*planStatisticsRestoreDatabase) Scan(
+	context.Context,
+	string,
+	[]any,
+	...any,
+) error {
+	return nil
+}
+
+func (d *planStatisticsRestoreDatabase) ExecSession(
+	_ context.Context,
+	statements ...string,
+) error {
+	d.events = append(d.events, "SESSION: "+strings.Join(statements, " | "))
+	return nil
+}
+
+func TestCombinedPlanStatisticsRestoreExecutesPrerequisitesBeforeAnalyze(
+	t *testing.T,
+) {
+	var actions []Action
+	var sequence int64
+	for _, scenario := range []string{
+		"planchange_stats_lookup",
+		"planchange_stats_ndistinct",
+		"planchange_stats_extended",
+	} {
+		mutations, err := PlanMutationSet("run-stats", "gsbench", scenario)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mutation := range mutations {
+			sequence++
+			mutation.TargetProduct = ProductGaussDB
+			action := SQLAction(mutation)
+			action.Sequence = sequence
+			action.State = MutationApplied
+			actions = append(actions, action)
+		}
+	}
+
+	_, ordered, err := prepareRestorePlan(
+		RestoreDiscovery{DatabaseActions: actions},
+		"run-stats",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := &planStatisticsRestoreDatabase{}
+	executor := dbActionExecutor{db: database}
+	for _, action := range ordered {
+		if err := executor.Restore(context.Background(), action); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	want := []string{
+		`ALTER TABLE "gsbench".plan_data ADD STATISTICS ((stats_corr_a,stats_corr_b))`,
+		`ALTER TABLE "gsbench".plan_data ALTER COLUMN stats_ndistinct_key RESET (n_distinct)`,
+		`ALTER TABLE "gsbench".plan_data ALTER COLUMN stats_ndistinct_key SET STATISTICS -1`,
+		`ALTER TABLE "gsbench".plan_data ALTER COLUMN lookup_key RESET (n_distinct)`,
+		`SESSION: SET default_statistics_target=-2 | ANALYZE "gsbench".plan_data ((stats_corr_a,stats_corr_b)) | RESET default_statistics_target`,
+		`ANALYZE "gsbench".plan_data(stats_ndistinct_key)`,
+		`ANALYZE "gsbench".plan_data(lookup_key)`,
+	}
+	if !reflect.DeepEqual(database.events, want) {
+		t.Fatalf("restore events=%q want=%q", database.events, want)
+	}
+}
+
+func compactPlanDDL(statement string) string {
+	return strings.NewReplacer(
+		" ", "",
+		"\t", "",
+		"\n", "",
+		`"`, "",
+	).Replace(strings.ToLower(statement))
 }
 
 func TestPlanChangeMutationsAreIndependentlyRestorable(t *testing.T) {
-	for _, scenario := range []string{"planchange_stats_target", "planchange_stats_ndistinct", "planchange_stats_extended"} {
+	for _, scenario := range []string{
+		"planchange_stats_lookup",
+		"planchange_stats_ndistinct",
+		"planchange_stats_extended",
+	} {
 		mutations, err := PlanMutationSet("run-1", "gsbench", scenario)
 		if err != nil {
 			t.Fatal(err)
@@ -220,10 +470,6 @@ func TestPlanChangeMutationsAreIndependentlyRestorable(t *testing.T) {
 			}
 		}
 	}
-	stats, _ := PlanMutationSet("run-1", "gsbench", "planchange_stats_target")
-	if !strings.Contains(stats[0].InverseSQL, "SET STATISTICS -1") {
-		t.Fatalf("stats target inverse=%q", stats[0].InverseSQL)
-	}
 	extended, _ := PlanMutationSet("run-1", "gsbench", "planchange_stats_extended")
 	if !strings.Contains(extended[0].InverseSQL, "ADD STATISTICS") {
 		t.Fatalf("extended statistics inverse=%q", extended[0].InverseSQL)
@@ -231,7 +477,11 @@ func TestPlanChangeMutationsAreIndependentlyRestorable(t *testing.T) {
 }
 
 func TestEveryPlanMutationRestoresAfterAnInterruptedAction(t *testing.T) {
-	for _, scenario := range []string{"planchange_stats_target", "planchange_stats_ndistinct", "planchange_stats_extended"} {
+	for _, scenario := range []string{
+		"planchange_stats_lookup",
+		"planchange_stats_ndistinct",
+		"planchange_stats_extended",
+	} {
 		mutations, err := PlanMutationSet("run-1", "gsbench", scenario)
 		if err != nil {
 			t.Fatal(err)
@@ -255,99 +505,43 @@ func TestEveryPlanMutationRestoresAfterAnInterruptedAction(t *testing.T) {
 	}
 }
 
-type planStatisticsRestoreDatabase struct {
-	events []string
-}
-
-func (d *planStatisticsRestoreDatabase) Exec(
-	_ context.Context,
-	query string,
-	_ ...any,
-) (sql.Result, error) {
-	d.events = append(d.events, query)
-	return nil, nil
-}
-
-func (d *planStatisticsRestoreDatabase) ExecSession(
-	_ context.Context,
-	statements ...string,
-) error {
-	d.events = append(d.events, "SESSION: "+strings.Join(statements, " | "))
-	return nil
-}
-
-func (d *planStatisticsRestoreDatabase) Scan(
-	context.Context,
-	string,
-	[]any,
-	...any,
-) error {
-	return nil
-}
-
-func TestPlanStatisticsRestoreExecutesPrerequisitesBeforeAnalyze(t *testing.T) {
-	tests := []struct {
-		scenario string
-		want     []string
-	}{
-		{
-			scenario: "planchange_stats_target",
-			want: []string{
-				"ALTER TABLE gsbench.plan_data ALTER COLUMN stats_target_key SET STATISTICS -1",
-				"ANALYZE gsbench.plan_data(stats_target_key)",
-			},
-		},
-		{
-			scenario: "planchange_stats_ndistinct",
-			want: []string{
-				"ALTER TABLE gsbench.plan_data ALTER COLUMN stats_ndistinct_key RESET (n_distinct)",
-				"ALTER TABLE gsbench.plan_data ALTER COLUMN stats_ndistinct_key SET STATISTICS -1",
-				"ANALYZE gsbench.plan_data(stats_ndistinct_key)",
-			},
-		},
-		{
-			scenario: "planchange_stats_extended",
-			want: []string{
-				"ALTER TABLE gsbench.plan_data ADD STATISTICS ((stats_corr_a,stats_corr_b))",
-				"SESSION: SET default_statistics_target=-2 | ANALYZE gsbench.plan_data ((stats_corr_a,stats_corr_b)) | RESET default_statistics_target",
-			},
-		},
+func TestExtendedStatisticsAnalyzeRestoresOnOneSession(t *testing.T) {
+	mutations, err := PlanMutationSet(
+		"run-1", "gsbench", "planchange_stats_extended",
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	for _, test := range tests {
-		t.Run(test.scenario, func(t *testing.T) {
-			mutations, err := PlanMutationSet("run-1", "gsbench", test.scenario)
-			if err != nil {
-				t.Fatal(err)
-			}
-			actions := make([]Action, len(mutations))
-			for index, mutation := range mutations {
-				action := SQLAction(mutation)
-				action.Sequence = int64(index + 1)
-				action.State = MutationApplied
-				actions[index] = action
-			}
-			_, ordered, err := prepareRestorePlan(
-				RestoreDiscovery{DatabaseActions: actions},
-				"run-1",
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			database := &planStatisticsRestoreDatabase{}
-			executor := dbActionExecutor{db: database}
-			for _, action := range ordered {
-				if err := executor.Preflight(context.Background(), action); err != nil {
-					t.Fatal(err)
-				}
-				if err := executor.Restore(context.Background(), action); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if !reflect.DeepEqual(database.events, test.want) {
-				t.Fatalf("restore events=%q want=%q", database.events, test.want)
-			}
-		})
+	var analyze Mutation
+	for _, mutation := range mutations {
+		if mutation.Kind == "statistics_extended_analyze" {
+			analyze = mutation
+			break
+		}
+	}
+	want := []string{
+		"SET default_statistics_target=-2",
+		"ANALYZE \"gsbench\".plan_data ((stats_corr_a,stats_corr_b))",
+		"RESET default_statistics_target",
+	}
+	if !reflect.DeepEqual(analyze.InverseSessionSQL, want) {
+		t.Fatalf("inverse session SQL=%v want=%v", analyze.InverseSessionSQL, want)
+	}
+	action := SQLAction(analyze)
+	database := &planSessionRestoreDatabase{}
+	executor := dbActionExecutor{db: database}
+	if err := executor.Preflight(context.Background(), action); err != nil {
+		t.Fatal(err)
+	}
+	if err := executor.Restore(context.Background(), action); err != nil {
+		t.Fatal(err)
+	}
+	if len(database.execCalls) != 0 ||
+		!reflect.DeepEqual(database.sessionCalls, [][]string{want}) {
+		t.Fatalf(
+			"exec=%v session=%v",
+			database.execCalls,
+			database.sessionCalls,
+		)
 	}
 }

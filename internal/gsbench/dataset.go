@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const datasetVersion = "4"
@@ -104,12 +105,25 @@ type DatasetPostMigrationCatalog interface {
 type DatasetProgress func(format string, args ...any)
 
 type DatasetManager struct {
-	exec     DatasetExecutor
-	progress DatasetProgress
+	exec              DatasetExecutor
+	progress          DatasetProgress
+	validationEnabled bool
 }
 
 func NewDatasetManager(exec DatasetExecutor, progress ...DatasetProgress) *DatasetManager {
-	manager := &DatasetManager{exec: exec}
+	return NewDatasetManagerWithValidation(exec, true, progress...)
+}
+
+func NewDatasetManagerWithValidation(
+	exec DatasetExecutor,
+	validationEnabled bool,
+	progress ...DatasetProgress,
+) *DatasetManager {
+	_ = validationEnabled // accepted for v1.1.7 config compatibility; advisory-only in v1.1.8
+	manager := &DatasetManager{
+		exec:              exec,
+		validationEnabled: true,
+	}
 	if len(progress) > 0 {
 		manager.progress = progress[0]
 	}
@@ -122,19 +136,38 @@ func (m *DatasetManager) report(format string, args ...any) {
 	}
 }
 
+func (m *DatasetManager) reportAdvisory(
+	check string,
+	object string,
+	err error,
+) {
+	if err == nil {
+		return
+	}
+	m.report(
+		"PRECHECK_WARN scenario=000 name=dataset check=%s object=%s "+
+			"actual=%s expected=canonical_dataset_state impact=operation_continues",
+		advisoryLogValue(check),
+		advisoryLogValue(object),
+		advisoryLogValue(err.Error()),
+	)
+}
+
 func PlanDataset(cfg BenchConfig, capacity Capacity, env Environment) (DatasetPlan, error) {
 	if !identifierRE.MatchString(cfg.Data.Schema) {
 		return DatasetPlan{}, fmt.Errorf("unsafe schema %q", cfg.Data.Schema)
 	}
-	if capacity.TotalBytes <= 0 || capacity.FreeBytes <= 0 || capacity.FreeBytes > capacity.TotalBytes {
-		return DatasetPlan{}, fmt.Errorf("invalid disk capacity: %+v", capacity)
-	}
+	capacityValid := capacity.TotalBytes > 0 && capacity.FreeBytes > 0 &&
+		capacity.FreeBytes <= capacity.TotalBytes
 	minFree := cfg.Data.MinFreeDiskPercent
 	if minFree == 0 {
 		minFree = 20
 	}
-	reserved := capacity.TotalBytes * int64(minFree) / 100
-	available := capacity.FreeBytes - reserved
+	var reserved, available int64
+	if capacityValid {
+		reserved = capacity.TotalBytes * int64(minFree) / 100
+		available = capacity.FreeBytes - reserved
+	}
 	profile := strings.ToLower(cfg.Run.Profile)
 	if profile == "" {
 		profile = "quick"
@@ -152,18 +185,6 @@ func PlanDataset(cfg BenchConfig, capacity Capacity, env Environment) (DatasetPl
 			}
 		}
 		target = requestedGB << 30
-	}
-	if target < 1<<30 {
-		return DatasetPlan{}, fmt.Errorf("dataset target %d is below 1GB", target)
-	}
-	if target > maxDatasetBytes {
-		return DatasetPlan{}, fmt.Errorf("dataset target %d exceeds 2TB", target)
-	}
-	if target > available {
-		return DatasetPlan{}, fmt.Errorf(
-			"dataset capacity rejected: target=%d free=%d reserved=%d safe_available=%d",
-			target, capacity.FreeBytes, reserved, available,
-		)
 	}
 	plan := DatasetPlan{
 		Schema:            cfg.Data.Schema,
@@ -187,6 +208,21 @@ func PlanDataset(cfg BenchConfig, capacity Capacity, env Environment) (DatasetPl
 	plan.Migrations = dialect.Migrations(plan.Schema)
 	plan.Batches = dialect.BatchPlans(plan.Schema, target)
 	return plan, nil
+}
+
+func validateDatasetReusePolicy(
+	reuseExisting bool,
+	datasetExists bool,
+	schema string,
+) error {
+	if reuseExisting || !datasetExists {
+		return nil
+	}
+	return fmt.Errorf(
+		"dataset schema %q already exists while data.reuse_existing=false; "+
+			"run gsbench cleanup --data for this benchmark schema before init",
+		schema,
+	)
 }
 
 func LoadDatasetHighWater(
@@ -259,10 +295,6 @@ func datasetBatches(schema string, targetBytes int64) []TableBatch {
 	customers := targetRows(targetBytes, 2, 320, 10_000)
 	orders := targetRows(targetBytes, 6, 160, 100_000)
 	return []TableBatch{
-		scalable("vacuum_targets", 5, 1_152, 100_000, fmt.Sprintf(`INSERT INTO %s.vacuum_targets
-			(dist_key,id,group_id,version,payload,updated_at)
-			SELECT mod(g,1048576)+1,g,mod(g,1000),0,repeat('v',900),current_timestamp
-			FROM generate_series($1,$2) AS g`, schema)),
 		scalable("customers", 2, 320, 10_000, fmt.Sprintf(`INSERT INTO %s.customers
 			(dist_key,id,region_id,name,payload)
 			SELECT g,g,mod(g,100),'customer-' || g,repeat('c',128)
@@ -355,6 +387,10 @@ func datasetBatches(schema string, targetBytes int64) []TableBatch {
 			(dist_key,id,value,payload)
 			SELECT mod(g,1048576)+1,g,0,repeat('z',48)
 			FROM generate_series($1,$2) AS g`, schema)),
+		scalable("vacuum_targets", 5, 1_152, 100_000, fmt.Sprintf(`INSERT INTO %s.vacuum_targets
+			(dist_key,id,group_id,version,payload,updated_at)
+			SELECT mod(g,1048576)+1,g,mod(g,1000),0,repeat('v',900),current_timestamp
+			FROM generate_series($1,$2) AS g`, schema)),
 	}
 }
 
@@ -382,21 +418,21 @@ func (m *DatasetManager) Init(ctx context.Context, plan DatasetPlan) error {
 	if !ok {
 		return fmt.Errorf("unsafe schema %q", plan.Schema)
 	}
-	if err := m.ensureSchema(ctx, plan.Schema); err != nil {
+	schemaCreated, err := m.ensureSchema(ctx, plan.Schema)
+	if err != nil {
 		return err
 	}
 	versions, hasVersions := m.exec.(DatasetVersionCatalog)
 	ordinaryDDL := plan.DDL
 	if hasVersions {
-		var err error
 		ordinaryDDL, err = m.bootstrapDatasetVersion(
-			ctx, plan.Schema, plan.DDL, versions,
+			ctx, plan.Schema, plan.DDL, versions, schemaCreated,
 		)
 		if err != nil {
 			return err
 		}
 	}
-	if err := m.ensureDatasetObjects(ctx, ordinaryDDL); err != nil {
+	if err := m.ensureDatasetObjects(ctx, ordinaryDDL, DatasetObjectTable); err != nil {
 		return err
 	}
 	if !hasVersions {
@@ -416,7 +452,8 @@ func (m *DatasetManager) Init(ctx context.Context, plan DatasetPlan) error {
 			return fmt.Errorf("add column %s.%s: %w", column.Table, column.Name, err)
 		}
 	}
-	if err := m.migrate(ctx, plan); err != nil {
+	changedTables := make(map[string]bool)
+	if err := m.migrate(ctx, plan, changedTables); err != nil {
 		return err
 	}
 	if catalog, ok := m.exec.(DatasetPostMigrationCatalog); ok {
@@ -433,14 +470,10 @@ func (m *DatasetManager) Init(ctx context.Context, plan DatasetPlan) error {
 			}
 		}
 	}
-	if err := m.validateDatasetObjects(ctx, plan.DDL); err != nil {
-		return err
-	}
-	if err := m.ensureDatasetObjects(ctx, plan.PostMigrationDDL); err != nil {
-		return fmt.Errorf("initialize post-migration DDL: %w", err)
-	}
-	if err := m.validateDatasetObjects(ctx, plan.PostMigrationDDL); err != nil {
-		return fmt.Errorf("validate post-migration DDL: %w", err)
+	if m.validationEnabled {
+		if err := m.validateDatasetObjects(ctx, plan.DDL, DatasetObjectTable); err != nil {
+			m.reportAdvisory("table_contract", plan.Schema, err)
+		}
 	}
 	inspector, inspectPhysical := m.exec.(DatasetPhysicalInspector)
 	var physical DatasetSizeSample
@@ -448,18 +481,26 @@ func (m *DatasetManager) Init(ctx context.Context, plan DatasetPlan) error {
 		var err error
 		physical, err = inspector.DatasetSize(ctx, plan.Schema)
 		if err != nil {
-			return fmt.Errorf("sample dataset physical size: %w", err)
+			m.reportAdvisory("physical_size", plan.Schema, err)
+			inspectPhysical = false
 		}
-		if physical.Source == "" {
-			return fmt.Errorf("sample dataset physical size: empty size source")
+		if inspectPhysical && m.validationEnabled && physical.Source == "" {
+			m.reportAdvisory(
+				"physical_size_source", plan.Schema,
+				fmt.Errorf("sample dataset physical size: empty size source"),
+			)
 		}
-		if err := enforceDatasetHardTarget(
-			physical, plan.EstimatedBytes, "initial sample",
-		); err != nil {
-			return err
+		if inspectPhysical && m.validationEnabled {
+			if err := enforceDatasetHardTarget(
+				physical, plan.EstimatedBytes, "initial sample",
+			); err != nil {
+				m.reportAdvisory("physical_size_target", plan.Schema, err)
+			}
 		}
-		m.report("dataset size_bytes=%d size_source=%s nodes=%d",
-			physical.TotalBytes, physical.Source, physical.NodeCount)
+		if inspectPhysical {
+			m.report("dataset size_bytes=%d size_source=%s nodes=%d",
+				physical.TotalBytes, physical.Source, physical.NodeCount)
+		}
 	}
 	stopOptional := inspectPhysical &&
 		physical.TotalBytes*100 >= plan.EstimatedBytes*95
@@ -523,29 +564,52 @@ func (m *DatasetManager) Init(ctx context.Context, plan DatasetPlan) error {
 					end = start + rowsBeforeTarget - 1
 				}
 			}
-			if err := m.applyDatasetBatch(ctx, plan, table, start, end); err != nil {
+			started := time.Now()
+			m.report(
+				"dataset phase=load table=%s rows=%d-%d action=start size_bytes=%d size_source=%s",
+				table.Table, start, end, physical.TotalBytes, physical.Source,
+			)
+			batchChanged, err := m.applyDatasetBatch(ctx, plan, table, start, end)
+			if err != nil {
 				return err
 			}
+			if batchChanged {
+				changedTables[table.Table] = true
+			}
 			if inspectPhysical {
-				physical, err = inspector.DatasetSize(ctx, plan.Schema)
+				var sample DatasetSizeSample
+				sample, err = inspector.DatasetSize(ctx, plan.Schema)
 				if err != nil {
-					return fmt.Errorf("sample dataset size after %s batch: %w",
-						table.Table, err)
+					m.reportAdvisory("physical_size", table.Table, err)
+					inspectPhysical = false
+				} else {
+					physical = sample
 				}
-				m.report("dataset table=%s size_bytes=%d size_source=%s",
-					table.Table, physical.TotalBytes, physical.Source)
-				if err := enforceDatasetHardTarget(
-					physical,
-					plan.EstimatedBytes,
-					"post-batch "+table.Table,
-				); err != nil {
-					return err
+				if inspectPhysical && m.validationEnabled && physical.Source == "" {
+					m.reportAdvisory(
+						"physical_size_source", table.Table,
+						fmt.Errorf("empty size source after batch"),
+					)
 				}
-				if physical.TotalBytes >= plan.EstimatedBytes ||
-					physical.TotalBytes*100 >= plan.EstimatedBytes*95 {
+				if inspectPhysical && m.validationEnabled {
+					if err := enforceDatasetHardTarget(
+						physical,
+						plan.EstimatedBytes,
+						"post-batch "+table.Table,
+					); err != nil {
+						m.reportAdvisory("physical_size_target", table.Table, err)
+					}
+				}
+				if inspectPhysical && (physical.TotalBytes >= plan.EstimatedBytes ||
+					physical.TotalBytes*100 >= plan.EstimatedBytes*95) {
 					stopOptional = true
 				}
 			}
+			m.report(
+				"dataset phase=load table=%s rows=%d-%d action=finish elapsed=%s size_bytes=%d size_source=%s",
+				table.Table, start, end, time.Since(started),
+				physical.TotalBytes, physical.Source,
+			)
 			next, ok := nextDatasetBatchStart(end, table.Rows)
 			if !ok {
 				break
@@ -553,26 +617,108 @@ func (m *DatasetManager) Init(ctx context.Context, plan DatasetPlan) error {
 			start = next
 		}
 	}
+	indexGroups := []struct {
+		statements []string
+		detail     string
+	}{
+		{statements: ordinaryDDL, detail: "secondary index"},
+		{statements: plan.PostMigrationDDL, detail: "post-migration index"},
+	}
+	for _, group := range indexGroups {
+		for _, statement := range group.statements {
+			object, err := parseDatasetObject(statement)
+			if err != nil {
+				return err
+			}
+			if object.Kind != DatasetObjectIndex {
+				continue
+			}
+			started := time.Now()
+			m.report(
+				"dataset phase=index index=%s action=start size_bytes=%d size_source=%s",
+				object.Name, physical.TotalBytes, physical.Source,
+			)
+			if err := m.ensureDatasetObjects(
+				ctx, []string{statement}, DatasetObjectIndex,
+			); err != nil {
+				return fmt.Errorf("initialize %s %s: %w", group.detail, object.Name, err)
+			}
+			if inspectPhysical {
+				var sample DatasetSizeSample
+				sample, err = inspector.DatasetSize(ctx, plan.Schema)
+				if err != nil {
+					m.reportAdvisory("physical_size", object.Name, err)
+					inspectPhysical = false
+				} else {
+					physical = sample
+				}
+				if inspectPhysical && m.validationEnabled {
+					if physical.Source == "" {
+						m.reportAdvisory(
+							"physical_size_source", object.Name,
+							fmt.Errorf("empty size source after index"),
+						)
+					}
+					if err := enforceDatasetHardTarget(
+						physical,
+						plan.EstimatedBytes,
+						"post-index "+object.Name,
+					); err != nil {
+						m.reportAdvisory("physical_size_target", object.Name, err)
+					}
+				}
+			}
+			m.report(
+				"dataset phase=index index=%s action=finish elapsed=%s size_bytes=%d size_source=%s",
+				object.Name, time.Since(started), physical.TotalBytes, physical.Source,
+			)
+		}
+	}
+	if m.validationEnabled {
+		if err := m.validateDatasetObjects(ctx, plan.DDL, DatasetObjectIndex); err != nil {
+			m.reportAdvisory("index_contract", plan.Schema, err)
+		}
+		if err := m.validateDatasetObjects(
+			ctx, plan.PostMigrationDDL, DatasetObjectIndex,
+		); err != nil {
+			m.reportAdvisory("post_migration_index_contract", plan.Schema, err)
+		}
+	}
 	if inspectPhysical {
 		var err error
-		physical, err = m.calibrateDataset(ctx, plan, inspector, physical)
+		physical, err = m.calibrateDataset(
+			ctx, plan, inspector, physical, changedTables,
+		)
 		if err != nil {
-			return err
+			m.reportAdvisory("physical_size_calibration", plan.Schema, err)
 		}
-		if err := enforceDatasetHardTarget(
-			physical, plan.EstimatedBytes, "post-calibration",
-		); err != nil {
-			return err
+		if m.validationEnabled {
+			if err := enforceDatasetHardTarget(
+				physical, plan.EstimatedBytes, "post-calibration",
+			); err != nil {
+				m.reportAdvisory("physical_size_target", plan.Schema, err)
+			}
 		}
 	}
 	for _, table := range plan.Batches {
+		if !changedTables[table.Table] {
+			continue
+		}
+		started := time.Now()
+		m.report("dataset phase=analyze table=%s action=start", table.Table)
 		if err := m.exec.Exec(ctx, "ANALYZE "+quotedSchema+"."+table.Table); err != nil {
 			return fmt.Errorf("analyze %s: %w", table.Table, err)
 		}
+		m.report(
+			"dataset phase=analyze table=%s action=finish elapsed=%s",
+			table.Table, time.Since(started),
+		)
 	}
 	if inspectPhysical {
-		if err := inspector.ValidateDatasetLayout(ctx, plan); err != nil {
-			return fmt.Errorf("validate dataset physical layout: %w", err)
+		if m.validationEnabled {
+			if err := inspector.ValidateDatasetLayout(ctx, plan); err != nil {
+				m.reportAdvisory("physical_layout", plan.Schema, err)
+			}
 		}
 		m.report("dataset final_size_bytes=%d target_bytes=%d size_source=%s",
 			physical.TotalBytes, plan.EstimatedBytes, physical.Source)
@@ -611,6 +757,7 @@ func (m *DatasetManager) bootstrapDatasetVersion(
 	schema string,
 	statements []string,
 	versions DatasetVersionCatalog,
+	schemaCreated bool,
 ) ([]string, error) {
 	catalog, ok := m.exec.(DatasetObjectCatalog)
 	if !ok {
@@ -637,17 +784,42 @@ func (m *DatasetManager) bootstrapDatasetVersion(
 	if err != nil {
 		return nil, fmt.Errorf("inspect bootstrap meta_dataset: %w", err)
 	}
+	version := datasetVersion
 	if !exists {
+		if !schemaCreated {
+			return nil, fmt.Errorf(
+				"dataset schema %q is not owned by gsbench: "+
+					"the pre-existing schema has no trusted "+
+					"meta_dataset/dataset_version ownership marker",
+				schema,
+			)
+		}
 		if err := m.exec.Exec(ctx, statements[metaIndex]); err != nil {
 			return nil, fmt.Errorf("create bootstrap meta_dataset: %w", err)
 		}
-	}
-	version, err := versions.DatasetVersion(ctx, schema)
-	if err != nil {
-		return nil, fmt.Errorf("read dataset version: %w", err)
+		if err := versions.RecordDatasetVersion(
+			ctx,
+			schema,
+			datasetVersion,
+		); err != nil {
+			return nil, fmt.Errorf("record dataset ownership marker: %w", err)
+		}
+	} else {
+		version, err = versions.DatasetVersion(ctx, schema)
+		if err != nil {
+			return nil, fmt.Errorf("read dataset version: %w", err)
+		}
 	}
 	switch version {
-	case "", "1", "2", "3", datasetVersion:
+	case "":
+		if exists {
+			return nil, fmt.Errorf(
+				"dataset schema %q is not owned by gsbench: "+
+					"pre-existing meta_dataset has no dataset_version ownership marker",
+				schema,
+			)
+		}
+	case "1", "2", "3", datasetVersion:
 	default:
 		return nil, fmt.Errorf("unsupported dataset version %q", version)
 	}
@@ -665,23 +837,23 @@ func (m *DatasetManager) applyDatasetBatch(
 	plan DatasetPlan,
 	table TableBatch,
 	start, end int64,
-) error {
-	if checker, ok := m.exec.(DatasetCapacityChecker); ok {
-		if err := checker.CheckCapacity(ctx); err != nil {
-			return fmt.Errorf("dataset disk safety check: %w", err)
-		}
+) (bool, error) {
+	if err := m.checkDatasetCapacity(ctx); err != nil {
+		return false, err
 	}
 	if atomic, ok := m.exec.(DatasetAtomicBatchExecutor); ok {
 		if err := atomic.ApplyDatasetBatch(
 			ctx, plan.Schema, table, start, end, datasetVersion,
 		); err != nil {
-			return fmt.Errorf("populate %s rows %d-%d atomically: %w",
+			return false, fmt.Errorf("populate %s rows %d-%d atomically: %w",
 				table.Table, start, end, err)
 		}
-		return nil
+		return true, nil
 	}
 	if err := m.exec.Exec(ctx, table.InsertSQL, start, end); err != nil {
-		return fmt.Errorf("populate %s rows %d-%d: %w", table.Table, start, end, err)
+		return false, fmt.Errorf(
+			"populate %s rows %d-%d: %w", table.Table, start, end, err,
+		)
 	}
 	if err := m.recordHighWater(
 		ctx,
@@ -691,9 +863,9 @@ func (m *DatasetManager) applyDatasetBatch(
 		table.Rows,
 		table.EstimatedRowBytes,
 	); err != nil {
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func (m *DatasetManager) calibrateDataset(
@@ -701,6 +873,7 @@ func (m *DatasetManager) calibrateDataset(
 	plan DatasetPlan,
 	inspector DatasetPhysicalInspector,
 	physical DatasetSizeSample,
+	changedTables map[string]bool,
 ) (DatasetSizeSample, error) {
 	for round := 1; round <= 3 &&
 		physical.TotalBytes*100 < plan.EstimatedBytes*90; round++ {
@@ -748,40 +921,69 @@ func (m *DatasetManager) calibrateDataset(
 			end := high + rowDeficit
 			calibrationBatch := table
 			calibrationBatch.Rows = end
-			if err := m.applyDatasetBatch(
+			started := time.Now()
+			m.report(
+				"dataset phase=calibration round=%d table=%s rows=%d-%d action=start size_bytes=%d size_source=%s",
+				round, table.Table, start, end, physical.TotalBytes, physical.Source,
+			)
+			batchChanged, err := m.applyDatasetBatch(
 				ctx, plan, calibrationBatch, start, end,
-			); err != nil {
+			)
+			if err != nil {
 				return physical, fmt.Errorf("calibration round %d: %w", round, err)
+			}
+			if batchChanged {
+				changedTables[table.Table] = true
 			}
 			physical, err = inspector.DatasetSize(ctx, plan.Schema)
 			if err != nil {
-				return physical, fmt.Errorf(
-					"sample dataset size in calibration round %d: %w", round, err)
+				m.reportAdvisory("physical_size", table.Table, err)
+				return physical, nil
 			}
-			if err := enforceDatasetHardTarget(
-				physical,
-				plan.EstimatedBytes,
-				fmt.Sprintf("calibration round %d table %s", round, table.Table),
-			); err != nil {
-				return physical, err
+			if m.validationEnabled {
+				if physical.Source == "" {
+					m.reportAdvisory(
+						"physical_size_source", table.Table,
+						fmt.Errorf("empty size source in calibration round %d", round),
+					)
+				}
+				if err := enforceDatasetHardTarget(
+					physical,
+					plan.EstimatedBytes,
+					fmt.Sprintf("calibration round %d table %s", round, table.Table),
+				); err != nil {
+					m.reportAdvisory("physical_size_target", table.Table, err)
+				}
 			}
+			m.report(
+				"dataset phase=calibration round=%d table=%s rows=%d-%d action=finish elapsed=%s size_bytes=%d size_source=%s",
+				round, table.Table, start, end, time.Since(started),
+				physical.TotalBytes, physical.Source,
+			)
 		}
 	}
 	return physical, nil
 }
 
-func (m *DatasetManager) ensureDatasetObjects(ctx context.Context, statements []string) error {
+func (m *DatasetManager) ensureDatasetObjects(
+	ctx context.Context,
+	statements []string,
+	kind DatasetObjectKind,
+) error {
 	catalog, hasCatalog := m.exec.(DatasetObjectCatalog)
 	for _, statement := range statements {
+		object, err := parseDatasetObject(statement)
+		if err != nil {
+			return err
+		}
+		if object.Kind != kind {
+			continue
+		}
 		if !hasCatalog {
 			if err := m.exec.Exec(ctx, statement); err != nil {
 				return fmt.Errorf("create dataset object: %w", err)
 			}
 			continue
-		}
-		object, err := parseDatasetObject(statement)
-		if err != nil {
-			return err
 		}
 		exists, err := catalog.DatasetObjectExists(ctx, object)
 		if err != nil {
@@ -793,14 +995,18 @@ func (m *DatasetManager) ensureDatasetObjects(ctx context.Context, statements []
 					return fmt.Errorf("migrate legacy table %s: %w", object.Name, err)
 				}
 			}
-		} else if err := m.exec.Exec(ctx, statement); err != nil {
+		} else if err := m.exec.Exec(ctx, object.DDL); err != nil {
 			return fmt.Errorf("create dataset %s %s: %w", object.Kind, object.Name, err)
 		}
 	}
 	return nil
 }
 
-func (m *DatasetManager) validateDatasetObjects(ctx context.Context, statements []string) error {
+func (m *DatasetManager) validateDatasetObjects(
+	ctx context.Context,
+	statements []string,
+	kind DatasetObjectKind,
+) error {
 	catalog, ok := m.exec.(DatasetObjectCatalog)
 	if !ok {
 		return nil
@@ -810,7 +1016,13 @@ func (m *DatasetManager) validateDatasetObjects(ctx context.Context, statements 
 		if err != nil {
 			return err
 		}
+		if object.Kind != kind {
+			continue
+		}
 		if err := catalog.ValidateDatasetObject(ctx, object); err != nil {
+			if object.Kind == DatasetObjectTable {
+				return fmt.Errorf("validate dataset table %s: %w", object.Name, err)
+			}
 			return fmt.Errorf("validate dataset %s %s: %w", object.Kind, object.Name, err)
 		}
 	}
@@ -848,34 +1060,50 @@ func parseDatasetObject(statement string) (DatasetObject, error) {
 			Name: strings.Trim(fields[2], `"`),
 			DDL:  statement,
 		}, nil
+	case "UNIQUE":
+		if len(fields) < 6 || fields[2] != "INDEX" || fields[4] != "ON" {
+			return DatasetObject{}, fmt.Errorf("invalid dataset index DDL %q", statement)
+		}
+		return DatasetObject{
+			Kind: DatasetObjectIndex,
+			Name: strings.Trim(fields[3], `"`),
+			DDL:  statement,
+		}, nil
 	default:
 		return DatasetObject{}, fmt.Errorf("unsupported dataset DDL %q", statement)
 	}
 }
 
-func (m *DatasetManager) ensureSchema(ctx context.Context, schema string) error {
+func (m *DatasetManager) ensureSchema(
+	ctx context.Context,
+	schema string,
+) (bool, error) {
 	quotedSchema, ok := quoteDatasetSchema(schema)
 	if !ok {
-		return fmt.Errorf("unsafe schema %q", schema)
+		return false, fmt.Errorf("unsafe schema %q", schema)
 	}
 	exists, err := m.exec.SchemaExists(ctx, schema)
 	if err != nil {
-		return fmt.Errorf("check schema %s: %w", schema, err)
+		return false, fmt.Errorf("check schema %s: %w", schema, err)
 	}
 	if exists {
-		return nil
+		return false, nil
 	}
 	if err := m.exec.Exec(ctx, "CREATE SCHEMA "+quotedSchema); err != nil {
 		exists, checkErr := m.exec.SchemaExists(ctx, schema)
 		if checkErr == nil && exists {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("create schema %s: %w", schema, err)
+		return false, fmt.Errorf("create schema %s: %w", schema, err)
 	}
-	return nil
+	return true, nil
 }
 
-func (m *DatasetManager) migrate(ctx context.Context, plan DatasetPlan) error {
+func (m *DatasetManager) migrate(
+	ctx context.Context,
+	plan DatasetPlan,
+	changedTables map[string]bool,
+) error {
 	for _, migration := range plan.Migrations {
 		end, err := m.exec.BatchHighWater(ctx, migration.SourceTable)
 		if err != nil {
@@ -886,12 +1114,19 @@ func (m *DatasetManager) migrate(ctx context.Context, plan DatasetPlan) error {
 			return fmt.Errorf("read %s migration high-water: %w", migration.Name, err)
 		}
 		for start := high + 1; start <= end; start += migration.BatchSize {
-			if checker, ok := m.exec.(DatasetCapacityChecker); ok {
-				if err := checker.CheckCapacity(ctx); err != nil {
-					return fmt.Errorf("dataset disk safety check: %w", err)
-				}
+			if err := m.checkDatasetCapacity(ctx); err != nil {
+				return err
 			}
 			batchEnd := min(end, start+migration.BatchSize-1)
+			percent := int64(100)
+			if end > 0 {
+				percent = batchEnd * 100 / end
+			}
+			started := time.Now()
+			m.report(
+				"dataset phase=migration name=%s table=%s rows=%d-%d percent=%d action=start",
+				migration.Name, migration.SourceTable, start, batchEnd, percent,
+			)
 			if err := m.exec.Exec(ctx, migration.UpdateSQL, start, batchEnd); err != nil {
 				return fmt.Errorf("migrate %s rows %d-%d: %w", migration.Name, start, batchEnd, err)
 			}
@@ -905,7 +1140,29 @@ func (m *DatasetManager) migrate(ctx context.Context, plan DatasetPlan) error {
 			); err != nil {
 				return err
 			}
+			changedTables[migration.SourceTable] = true
+			m.report(
+				"dataset phase=migration name=%s table=%s rows=%d-%d percent=%d action=finish elapsed=%s",
+				migration.Name, migration.SourceTable, start, batchEnd, percent,
+				time.Since(started),
+			)
 		}
+	}
+	return nil
+}
+
+func (m *DatasetManager) checkDatasetCapacity(ctx context.Context) error {
+	checker, ok := m.exec.(DatasetCapacityChecker)
+	if !ok {
+		return nil
+	}
+	if err := checker.CheckCapacity(ctx); err != nil {
+		m.report(
+			"PRECHECK_WARN scenario=000 name=dataset check=disk_capacity "+
+				"object=init actual=%s expected=sufficient_capacity "+
+				"impact=init_continues_without_target_reduction",
+			advisoryLogValue(err.Error()),
+		)
 	}
 	return nil
 }

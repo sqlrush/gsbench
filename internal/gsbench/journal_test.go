@@ -254,6 +254,23 @@ func TestApplyActionPersistsBeforeForwardExecution(t *testing.T) {
 	}
 }
 
+func TestJournalKeepsApplyPreflightWhenModelValidationDisabled(t *testing.T) {
+	store := &memoryActionStore{}
+	executor := &memoryActionExecutor{
+		preflightError: errors.New("preflight validation failed"),
+	}
+	err := NewJournalWithValidation(store, executor, false).ApplyAction(
+		context.Background(),
+		validSQLJournalAction(),
+	)
+	if err == nil || !strings.Contains(err.Error(), "preflight validation failed") {
+		t.Fatalf("error=%v", err)
+	}
+	if len(store.entries) != 0 {
+		t.Fatalf("entries=%+v states=%+v", store.entries, store.states)
+	}
+}
+
 func TestApplyActionPreflightRejectsUnusableSQLInverseBeforePersistence(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -552,6 +569,119 @@ func TestRestoreActionsUsesJournalEngineAndPreservesCoordinatorOrder(t *testing.
 	}
 }
 
+func TestRestorePlannedActionSkipsInverseWhenBaselineIsAlreadyPresent(t *testing.T) {
+	action := validSQLJournalAction()
+	action.Sequence = 7
+	action.State = MutationPlanned
+	action.Verify = []byte(
+		`{"sql":"SELECT baseline","expected":"true",` +
+			`"skip_inverse_when_restored":true}`,
+	)
+	store := &memoryActionStore{entries: []Action{action}}
+	restoreCalls := 0
+	executor := &memoryActionExecutor{
+		onRestore: func(Action) { restoreCalls++ },
+	}
+
+	if err := NewJournal(store, executor).restoreCoordinatorActions(
+		context.Background(), []Action{action},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if restoreCalls != 0 {
+		t.Fatalf("inverse executions=%d want=0", restoreCalls)
+	}
+	if len(executor.verifyActions) != 1 {
+		t.Fatalf("baseline verification calls=%d want=1", len(executor.verifyActions))
+	}
+	if store.states[7] != MutationRestored {
+		t.Fatalf("state=%q want=%q", store.states[7], MutationRestored)
+	}
+}
+
+func TestRestorePlannedActionWithoutSkipMarkerExecutesInverse(t *testing.T) {
+	action := validSQLJournalAction()
+	action.Sequence = 7
+	action.State = MutationPlanned
+	action.Verify = []byte(`{"sql":"SELECT 1","expected":"1"}`)
+	store := &memoryActionStore{entries: []Action{action}}
+	restoreCalls := 0
+	executor := &memoryActionExecutor{
+		onRestore: func(Action) { restoreCalls++ },
+	}
+
+	if err := NewJournal(store, executor).restoreCoordinatorActions(
+		context.Background(), []Action{action},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if restoreCalls != 1 {
+		t.Fatalf("inverse executions=%d want=1", restoreCalls)
+	}
+	if len(executor.verifyActions) != 1 {
+		t.Fatalf("restore verification calls=%d want=1", len(executor.verifyActions))
+	}
+}
+
+func TestRestoreResumedSkipMarkedActionRechecksBaseline(t *testing.T) {
+	for _, state := range []MutationState{
+		MutationRestoring,
+		MutationRestoreFailed,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			action := validSQLJournalAction()
+			action.Sequence = 7
+			action.State = state
+			action.Verify = []byte(
+				`{"sql":"SELECT baseline","expected":"true",` +
+					`"skip_inverse_when_restored":true}`,
+			)
+			store := &memoryActionStore{entries: []Action{action}}
+			restoreCalls := 0
+			executor := &memoryActionExecutor{
+				onRestore: func(Action) { restoreCalls++ },
+			}
+
+			if err := NewJournal(store, executor).restoreCoordinatorActions(
+				context.Background(), []Action{action},
+			); err != nil {
+				t.Fatal(err)
+			}
+			if restoreCalls != 0 {
+				t.Fatalf("inverse executions=%d want=0", restoreCalls)
+			}
+			if store.states[7] != MutationRestored {
+				t.Fatalf("state=%q want=%q", store.states[7], MutationRestored)
+			}
+		})
+	}
+}
+
+func TestRestoreAppliedActionStillExecutesInverseBeforeVerification(t *testing.T) {
+	action := validSQLJournalAction()
+	action.Sequence = 7
+	action.State = MutationApplied
+	action.Verify = []byte(`{"sql":"SELECT baseline","expected":"true"}`)
+	store := &memoryActionStore{entries: []Action{action}}
+	var events []string
+	executor := &memoryActionExecutor{
+		onRestore: func(Action) { events = append(events, "restore") },
+	}
+	executor.onPreflight = func(Action) { events = append(events, "preflight") }
+
+	if err := NewJournal(store, executor).restoreCoordinatorActions(
+		context.Background(), []Action{action},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(events, []string{"preflight", "restore"}) {
+		t.Fatalf("events=%v want=[preflight restore]", events)
+	}
+	if len(executor.verifyActions) != 1 {
+		t.Fatalf("restore verification calls=%d want=1", len(executor.verifyActions))
+	}
+}
+
 func TestRestoreVerificationFailureRemainsPendingForRetry(t *testing.T) {
 	action := validSQLJournalAction()
 	action.Sequence = 7
@@ -574,5 +704,27 @@ func TestRestoreVerificationFailureRemainsPendingForRetry(t *testing.T) {
 	pending, pendingErr := store.Pending(context.Background(), "run-1")
 	if pendingErr != nil || len(pending) != 1 {
 		t.Fatalf("pending = %+v, error = %v", pending, pendingErr)
+	}
+}
+
+func TestJournalKeepsRestoreVerificationWhenModelValidationDisabled(t *testing.T) {
+	action := validSQLJournalAction()
+	action.Sequence = 7
+	action.Verify = []byte(`{"sql":"SELECT restored","expected":"true"}`)
+	action.State = MutationApplied
+	store := &memoryActionStore{entries: []Action{action}}
+	executor := &memoryActionExecutor{
+		verifyError: errors.New("restore validation failed"),
+	}
+	err := NewJournalWithValidation(store, executor, false).
+		restoreCoordinatorActions(context.Background(), []Action{action})
+	if err == nil || !strings.Contains(err.Error(), "restore validation failed") {
+		t.Fatalf("error=%v", err)
+	}
+	if store.states[7] != MutationRestoreFailed {
+		t.Fatalf("state=%q want=%q", store.states[7], MutationRestoreFailed)
+	}
+	if len(executor.verifyActions) != 1 {
+		t.Fatalf("restore verification calls=%d", len(executor.verifyActions))
 	}
 }

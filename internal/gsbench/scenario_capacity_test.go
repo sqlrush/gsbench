@@ -1,18 +1,93 @@
 package gsbench
 
 import (
-	"context"
+	"math"
 	"strings"
 	"testing"
-	"time"
 )
 
-func TestConnectionTargetHonorsInstanceAndSafetyCeilings(t *testing.T) {
-	if got := connectionTarget(200, 95, 500); got != 190 {
+func TestConnectionTargetUsesPhysicalCapacity(t *testing.T) {
+	if got := connectionTarget(200, 95); got != 190 {
 		t.Fatalf("target=%d", got)
 	}
-	if got := connectionTarget(1000, 95, 500); got != 500 {
-		t.Fatalf("safety-capped target=%d", got)
+	if got := connectionTarget(1000, 95); got != 950 {
+		t.Fatalf("physical target=%d", got)
+	}
+	if got := connectionTarget(101, 95); got != 96 {
+		t.Fatalf("fractional target was not rounded up: %d", got)
+	}
+}
+
+func TestConnectionBudgetIgnoresArtificialSafetyCap(t *testing.T) {
+	budget, err := calculateConnectionBudget(103, 3, 20, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.UsableCapacity != 100 || budget.DesiredTotal != 90 ||
+		budget.WorkloadTarget != 70 || budget.ReachableTotal != 90 ||
+		budget.Limited {
+		t.Fatalf("budget=%+v", budget)
+	}
+}
+
+func TestConnectionBudgetSubtractsReservedAndExistingSessions(t *testing.T) {
+	budget, err := calculateConnectionBudget(101, 3, 7, 95)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.UsableCapacity != 98 || budget.DesiredTotal != 94 ||
+		budget.WorkloadTarget != 87 || budget.ReachableTotal != 94 {
+		t.Fatalf("budget=%+v", budget)
+	}
+	if budget.Limited {
+		t.Fatalf("unnecessarily limited budget=%+v", budget)
+	}
+
+	physical, err := calculateConnectionBudget(1000, 10, 100, 95)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if physical.Limited || physical.WorkloadTarget != 841 || physical.ReachableTotal != 941 {
+		t.Fatalf("physical budget=%+v", physical)
+	}
+	if math.Abs(physical.CeilingPercent-941.0/990.0*100) > 0.001 {
+		t.Fatalf("ceiling percent=%f budget=%+v", physical.CeilingPercent, physical)
+	}
+}
+
+func TestConnectionBudgetInjectsOnlyBaselineDelta(t *testing.T) {
+	budget, err := calculateConnectionBudget(103, 3, 80, 90)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.UsableCapacity != 100 || budget.DesiredTotal != 90 ||
+		budget.WorkloadTarget != 10 || budget.BaselinePercent != 80 {
+		t.Fatalf("budget=%+v", budget)
+	}
+}
+
+func TestConnectionBudgetAllowsAdvisoryTargets(t *testing.T) {
+	for _, target := range []int{79, 80} {
+		budget, err := calculateConnectionBudget(
+			103, 3, 80, target,
+		)
+		if err != nil || budget.WorkloadTarget != 0 {
+			t.Fatalf("target=%d budget=%+v err=%v", target, budget, err)
+		}
+	}
+	budget, err := calculateConnectionBudget(103, 3, 20, 150)
+	if err != nil || budget.WorkloadTarget != 80 || !budget.Limited {
+		t.Fatalf("above-capacity budget=%+v err=%v", budget, err)
+	}
+}
+
+func TestConnectionBudgetUsesAllPhysicalHeadroomAtOneHundredPercent(t *testing.T) {
+	budget, err := calculateConnectionBudget(103, 3, 20, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.WorkloadTarget != 80 || budget.ReachableTotal != 100 {
+		t.Fatalf("budget=%+v", budget)
 	}
 }
 
@@ -57,114 +132,51 @@ func TestParseThreadPoolWorkers(t *testing.T) {
 	}
 }
 
-func TestThreadPoolReachablePercentHonorsWorkerSafetyCeiling(t *testing.T) {
-	if got := threadPoolReachablePercent(800, 640); got != 80 {
-		t.Fatalf("reachable percent=%v, want 80", got)
-	}
-	if got := threadPoolReachablePercent(400, 640); got != 100 {
-		t.Fatalf("pool-sized safety ceiling reachable percent=%v, want 100", got)
-	}
-}
-
-func TestThreadPoolVerificationReportsUnreachableSafetyBound(t *testing.T) {
-	result := verifyThreadPoolResult(
-		95,
-		ControlResult{Actual: 1, ReachableMax: 80, Workers: 1},
-		true,
-		1,
-	)
-	if result.Outcome != OutcomeFailed ||
-		!strings.Contains(result.Message, "unreachable") ||
-		!strings.Contains(result.Message, "80.0%") {
-		t.Fatalf("result=%+v", result)
+func TestParseThreadPoolStatusIncludesPendingSessions(t *testing.T) {
+	status, ok := ParseThreadPoolStatus([]string{
+		"group 0: actual: 8 idle: 2 pending: 4",
+		"group 1: actual: 4 idle: 1 pending: 0",
+	})
+	if !ok || status.Actual != 12 || status.Idle != 3 || status.Pending != 4 {
+		t.Fatalf("status=%+v ok=%v", status, ok)
 	}
 }
 
-func TestThreadPoolVerificationAcceptsSustainedReachableTargetBand(t *testing.T) {
-	result := verifyThreadPoolResult(
-		75,
-		ControlResult{
-			Reached: true, Actual: 72.1, ReachableMax: 80, Workers: 577,
-		},
-		true,
-		10,
-	)
-	if result.Outcome != OutcomeSuccess {
-		t.Fatalf("result=%+v", result)
+func TestThreadCapacityUsesWorkerTopologyAndSessionHeadroom(t *testing.T) {
+	if got := threadSessionCapacity(1000, 10, 100, 640, 800); got != 640 {
+		t.Fatalf("session capacity=%d", got)
+	}
+	if got := threadSessionCapacity(500, 10, 480, 640, 800); got != 10 {
+		t.Fatalf("headroom-limited session capacity=%d", got)
 	}
 }
 
-func TestThreadPoolVerificationRequiresConsecutiveTargetSamples(t *testing.T) {
-	result := verifyThreadPoolResult(
-		75,
-		ControlResult{
-			Reached: false, Actual: 76, ReachableMax: 80, Workers: 600,
-		},
-		true,
-		10,
-	)
-	if result.Outcome != OutcomeFailed {
-		t.Fatalf("single target sample result=%+v", result)
+func TestThreadPressurePhysicalHeadroomIgnoresConfiguredCaps(t *testing.T) {
+	if got := physicalSessionHeadroom(1000, 10, 100); got != 890 {
+		t.Fatalf("physical headroom=%d want=890", got)
+	}
+	if got := physicalSessionHeadroom(500, 10, 490); got != 0 {
+		t.Fatalf("exhausted headroom=%d want=0", got)
 	}
 }
 
-func TestThreadPoolVerificationUsesControllerToleranceForReachability(t *testing.T) {
-	result := verifyThreadPoolResult(
-		82,
-		ControlResult{
-			Reached: true, Actual: 79, ReachableMax: 80, Workers: 640,
-		},
-		true,
-		10,
-	)
-	if result.Outcome != OutcomeSuccess {
-		t.Fatalf("target-band result=%+v", result)
+func TestThreadPressureCapacityLeavesCapAwareCapacityForOtherScenarios(t *testing.T) {
+	facts := connectionCapacityFacts{InstanceMax: 1000, Reserved: 10, Existing: 100}
+	if got := threadPressureCapacity(facts); got != 890 {
+		t.Fatalf("402 capacity=%d want=890", got)
+	}
+	if got := threadSessionCapacity(1000, 10, 100, 1, 1); got != 1 {
+		t.Fatalf("cap-aware capacity=%d want=1", got)
 	}
 }
 
-func TestThreadPoolFeedbackRampsToReachableBandAndSustainsIt(t *testing.T) {
-	actuator := &fakeActuator{}
-	controller := Controller{
-		Config: ControllerConfig{
-			Target: 75, Tolerance: 3, MinWorkers: 1, MaxWorkers: 640,
-			RequiredSamples: 3, Interval: time.Millisecond,
-		},
-		Actuator: actuator,
-		Sample: func(context.Context) Sample {
-			return Sample{
-				Available:    true,
-				Value:        float64(actuator.target) / 800 * 100,
-				ReachableMax: 80,
-			}
-		},
+func TestThreadPoolPercentAndCeilingIncludeExistingBusyWorkers(t *testing.T) {
+	status := ThreadPoolStatus{Actual: 100, Idle: 20}
+	if got := threadPoolPercent(status); got != 80 {
+		t.Fatalf("baseline=%v", got)
 	}
-
-	result := controller.Run(context.Background())
-
-	if !result.Reached || result.Workers != 577 || result.Samples != 12 {
-		t.Fatalf("result=%+v history=%v", result, actuator.history)
-	}
-	if len(actuator.history) < 2 ||
-		actuator.history[0] != 1 ||
-		actuator.history[1] != 65 {
-		t.Fatalf("thread-pool ramp history=%v", actuator.history)
-	}
-}
-
-func TestThreadPoolHoldSkipsWaitAfterUnreachableCeiling(t *testing.T) {
-	scenario := &ThreadScenario{control: ControlResult{
-		Ceiling: true, ReachableMax: 80,
-	}}
-	runtime := &Runtime{Config: BenchConfig{
-		Run: RunConfig{Duration: 200 * time.Millisecond},
-	}}
-
-	started := time.Now()
-	if err := scenario.Hold(context.Background(), runtime); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(started); elapsed >= 50*time.Millisecond {
-		t.Fatalf("unreachable thread-pool hold took %s", elapsed)
+	if got := threadUtilizationCeilingFromBaseline(status, 10); got != 90 {
+		t.Fatalf("ceiling=%v", got)
 	}
 }
 

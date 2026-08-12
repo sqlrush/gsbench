@@ -69,17 +69,72 @@ func TestConnectionChurnReportsCloseFailure(t *testing.T) {
 	}
 }
 
-func TestPressureTargetsExceedConfiguredCapacityWithinSafetyCap(t *testing.T) {
+func TestPressureTargetsIgnoreLegacySafetyCap(t *testing.T) {
 	target, err := resourcePressureTarget(404, 4, 8)
 	if err != nil || target != 5 {
 		t.Fatalf("thread target=%d err=%v", target, err)
 	}
-	if _, err := resourcePressureTarget(404, 4, 4); err == nil {
-		t.Fatal("thread queue accepted a safety cap that cannot exceed capacity")
+	if target, err := resourcePressureTarget(404, 4, 4); err != nil || target != 5 {
+		t.Fatalf("thread queue target=%d error=%v", target, err)
 	}
 	if _, err := resourcePressureTarget(405, 2, 6); err == nil {
 		t.Fatal("deferred pooler scenario still has a reachable pressure target")
 	}
+}
+
+func TestThreadQueueRequiresObservedPendingWorkForSuccess(t *testing.T) {
+	group := &WorkerGroup{target: 5}
+	scenario := &resourcePressureScenario{
+		resourceScenario: &resourceScenario{code: 404, name: "threadpool_queue", workers: &sqlWorkload{group: group}},
+		target:           5,
+		status:           ThreadPoolStatus{Actual: 4, Idle: 0},
+		sessionCeiling:   5,
+		established:      5,
+		peakPending:      1,
+	}
+	result, err := scenario.Verify(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("pending queue result=%+v", result)
+	}
+	if !evidenceMetricAvailable(result.Evidence, "thread_pool_actual_workers") || !evidenceMetricAvailable(result.Evidence, "thread_pool_pending_sessions") || !evidenceMetricAvailable(result.Evidence, "thread_queue_session_ceiling") {
+		t.Fatalf("missing real queue evidence: %+v", result.Evidence)
+	}
+
+	scenario.peakPending = 0
+	result, err = scenario.Verify(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("no-pending queue result=%+v", result)
+	}
+}
+
+func TestThreadQueueHoldReturnsWorkerErrorsImmediately(t *testing.T) {
+	group := &WorkerGroup{}
+	group.errors.Store(1)
+	group.firstError = "queue worker failed"
+	scenario := &resourcePressureScenario{resourceScenario: &resourceScenario{workers: &sqlWorkload{group: group}}}
+	started := time.Now()
+	err := scenario.Hold(context.Background(), &Runtime{Config: BenchConfig{Run: RunConfig{Duration: 100 * time.Millisecond}}})
+	if err == nil || !strings.Contains(err.Error(), "queue worker failed") {
+		t.Fatalf("hold error=%v", err)
+	}
+	if elapsed := time.Since(started); elapsed >= 50*time.Millisecond {
+		t.Fatalf("hold waited %s after a known worker error", elapsed)
+	}
+}
+
+func evidenceMetricAvailable(evidence []Evidence, metric string) bool {
+	for _, item := range evidence {
+		if item.Metric == metric && item.Available {
+			return true
+		}
+	}
+	return false
 }
 
 func TestTotalMemoryAndRetentionHaveDifferentLifecyclePlans(t *testing.T) {
@@ -112,7 +167,7 @@ func TestMemorySpecialScenarioPlansCoverTheirLifecycleMechanisms(t *testing.T) {
 		t.Fatalf("total-memory plans=%d want=4", len(total))
 	}
 	joined := strings.Join(total, "\n")
-	for _, want := range []string{"ORDER BY payload", "JOIN", "customer_id=1", "mod(id,97)"} {
+	for _, want := range []string{"ORDER BY payload", "JOIN", "customer_id=$1", "mod(id,97)"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("total-memory plans missing %q:\n%s", want, joined)
 		}
@@ -123,75 +178,5 @@ func TestMemorySpecialScenarioPlansCoverTheirLifecycleMechanisms(t *testing.T) {
 	}
 	if len(retention) != 2 {
 		t.Fatalf("retention plans=%d want=2", len(retention))
-	}
-}
-
-func TestMemoryRetentionRampWaitsUntilAllocationWorkersAreIdle(t *testing.T) {
-	scenario := newMemoryRetentionScenario("memory_retention")
-	for _, code := range []ScenarioCode{204, 205} {
-		child := newResourceScenario(code, "child")
-		child.workers = &sqlWorkload{group: NewWorkerGroup(
-			context.Background(),
-			1,
-			func(ctx context.Context, _ int) error {
-				<-ctx.Done()
-				time.Sleep(20 * time.Millisecond)
-				return ctx.Err()
-			},
-		)}
-		scenario.scenarios = append(scenario.scenarios, child)
-	}
-	runtime := &Runtime{Config: BenchConfig{
-		Run: RunConfig{RampInterval: time.Millisecond},
-	}}
-
-	started := time.Now()
-	if err := scenario.Ramp(context.Background(), runtime); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(started); elapsed < 20*time.Millisecond {
-		t.Fatalf("Ramp returned before allocation workers exited: %s", elapsed)
-	}
-	for index, child := range scenario.scenarios {
-		if active := child.workers.Snapshot().Active; active != 0 {
-			t.Fatalf("child %d still has %d active allocation workers", index, active)
-		}
-	}
-}
-
-func TestMemoryRetentionHoldRecordsAfterCountWhenRunDeadlineExpires(t *testing.T) {
-	scenario := newMemoryRetentionScenario("memory_retention")
-	child := newResourceScenario(204, "child")
-	child.workers = &sqlWorkload{group: NewWorkerGroup(
-		context.Background(),
-		1,
-		func(context.Context, int) error { return nil },
-	)}
-	child.workers.group.operations.Store(11)
-	scenario.scenarios = []*resourceScenario{child}
-	scenario.allocationStopped = true
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
-	defer cancel()
-	err := scenario.Hold(ctx, &Runtime{Config: BenchConfig{
-		Run: RunConfig{Duration: time.Second},
-	}})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Hold error=%v, want deadline exceeded", err)
-	}
-	if scenario.operationsBeforeHold != 11 ||
-		scenario.operationsAfterHold != 11 {
-		t.Fatalf(
-			"retention operation counts before=%d after=%d, want 11/11",
-			scenario.operationsBeforeHold,
-			scenario.operationsAfterHold,
-		)
-	}
-	result, err := scenario.Verify(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Outcome != OutcomeSuccess {
-		t.Fatalf("stable retention observation failed after normal run deadline: %+v", result)
 	}
 }

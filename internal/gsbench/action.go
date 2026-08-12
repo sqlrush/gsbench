@@ -9,6 +9,8 @@ import (
 	"unicode"
 )
 
+const sqlVerifyComparisonIndexDDL = "index_ddl"
+
 type ActionKind string
 
 const (
@@ -346,10 +348,23 @@ func SQLAction(m Mutation) Action {
 		}
 	}
 	if m.VerifyAction != "" {
+		comparison := ""
+		verifyValue := strings.ToUpper(strings.TrimSpace(m.VerifyValue))
+		if strings.HasPrefix(verifyValue, "CREATE INDEX ") ||
+			strings.HasPrefix(verifyValue, "CREATE UNIQUE INDEX ") {
+			comparison = sqlVerifyComparisonIndexDDL
+		}
 		action.Verify = marshalActionPayload(struct {
-			SQL      string `json:"sql"`
-			Expected string `json:"expected"`
-		}{SQL: m.VerifyAction, Expected: m.VerifyValue})
+			SQL                     string `json:"sql"`
+			Expected                string `json:"expected"`
+			Comparison              string `json:"comparison,omitempty"`
+			SkipInverseWhenRestored bool   `json:"skip_inverse_when_restored,omitempty"`
+		}{
+			SQL:                     m.VerifyAction,
+			Expected:                m.VerifyValue,
+			Comparison:              comparison,
+			SkipInverseWhenRestored: m.SkipInverseWhenRestored,
+		})
 	}
 	return action
 }
@@ -360,4 +375,31 @@ func marshalActionPayload(value any) json.RawMessage {
 		panic(fmt.Sprintf("marshal internal action payload: %v", err))
 	}
 	return payload
+}
+
+func sqlStatementFromActionPayload(payload json.RawMessage) (string, bool) {
+	var decoded struct {
+		SQL        string   `json:"sql"`
+		SessionSQL []string `json:"session_sql"`
+	}
+	if json.Unmarshal(payload, &decoded) != nil {
+		return "", false
+	}
+	statement := strings.TrimSpace(decoded.SQL)
+	if statement != "" {
+		return statement, true
+	}
+	for _, candidate := range decoded.SessionSQL {
+		candidate = strings.TrimSpace(candidate)
+		fields := strings.Fields(candidate)
+		if len(fields) != 0 && strings.EqualFold(fields[0], "ANALYZE") {
+			return candidate, true
+		}
+	}
+	for _, candidate := range decoded.SessionSQL {
+		if candidate = strings.TrimSpace(candidate); candidate != "" {
+			return candidate, true
+		}
+	}
+	return "", false
 }

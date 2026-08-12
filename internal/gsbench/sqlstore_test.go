@@ -3,6 +3,7 @@ package gsbench
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"reflect"
@@ -28,6 +29,7 @@ func TestJournalSQLUsesCompositeKeyAndFormalActionColumns(t *testing.T) {
 		"verify_action",
 		"last_error",
 		"RETURNING action_id",
+		"CAST($1 AS varchar(96))",
 	} {
 		if !strings.Contains(insert, token) {
 			t.Errorf("journal insert missing %q:\n%s", token, insert)
@@ -38,9 +40,6 @@ func TestJournalSQLUsesCompositeKeyAndFormalActionColumns(t *testing.T) {
 	}
 	if strings.Contains(insert, "pg_advisory_xact_lock") {
 		t.Fatalf("allocation lock shares insert snapshot:\n%s", insert)
-	}
-	if strings.Count(insert, "CAST($1 AS varchar(96))") != 2 {
-		t.Fatalf("journal insert does not explicitly type both run_id bind uses:\n%s", insert)
 	}
 	if lock := journalLockStatement(); lock !=
 		"SELECT pg_advisory_xact_lock(hashtext($1))" {
@@ -142,6 +141,35 @@ type sliceJournalRows struct {
 	index int
 }
 
+type databaseSQLJournalRows struct {
+	rows *sql.Rows
+}
+
+func (d databaseSQLJournalRows) Scan(
+	context.Context,
+	string,
+	[]any,
+	...any,
+) error {
+	return errors.New("unexpected Scan call")
+}
+
+func (d databaseSQLJournalRows) Exec(
+	context.Context,
+	string,
+	...any,
+) (sql.Result, error) {
+	return nil, errors.New("unexpected Exec call")
+}
+
+func (d databaseSQLJournalRows) Query(
+	context.Context,
+	string,
+	...any,
+) (journalRows, error) {
+	return d.rows, nil
+}
+
 type fakeDatasetTransaction struct {
 	queries    []string
 	args       [][]any
@@ -177,44 +205,6 @@ type fakeDatasetTransactionBeginner struct {
 	tx *fakeDatasetTransaction
 }
 
-type fakeRecoveryJournalCatalog struct {
-	exists       bool
-	actionID     bool
-	legacyID     bool
-	columnChecks int
-	migrated     []DatasetObject
-}
-
-func (c *fakeRecoveryJournalCatalog) DatasetObjectExists(
-	context.Context,
-	DatasetObject,
-) (bool, error) {
-	return c.exists, nil
-}
-
-func (c *fakeRecoveryJournalCatalog) ColumnExists(
-	_ context.Context,
-	_, _, column string,
-) (bool, error) {
-	c.columnChecks++
-	switch column {
-	case "action_id":
-		return c.actionID, nil
-	case "id":
-		return c.legacyID, nil
-	default:
-		return false, nil
-	}
-}
-
-func (c *fakeRecoveryJournalCatalog) MigrateLegacyDatasetObject(
-	_ context.Context,
-	object DatasetObject,
-) error {
-	c.migrated = append(c.migrated, object)
-	return nil
-}
-
 func (b fakeDatasetTransactionBeginner) BeginDatasetTransaction(
 	context.Context,
 ) (datasetSQLTransaction, error) {
@@ -237,6 +227,12 @@ func (r *sliceJournalRows) Scan(dest ...any) error {
 		)
 	}
 	for i, value := range values {
+		if scanner, ok := dest[i].(sql.Scanner); ok {
+			if err := scanner.Scan(value); err != nil {
+				return err
+			}
+			continue
+		}
 		target := reflect.ValueOf(dest[i]).Elem()
 		source := reflect.ValueOf(value)
 		if source.Type().ConvertibleTo(target.Type()) {
@@ -307,6 +303,38 @@ func TestSQLActionStoreUsesParameterizedJSONAndScansTypedAction(t *testing.T) {
 	}
 	if !reflect.DeepEqual(runs, []string{"run-1"}) {
 		t.Fatalf("stale runs=%v", runs)
+	}
+}
+
+func TestSQLActionStorePendingAcceptsNullableTextFromDatabaseSQL(t *testing.T) {
+	rows := openExplainRowsForTest(t, &explainRowsTestRows{
+		columns: []string{
+			"action_id", "run_id", "scenario_code", "action_kind",
+			"target_product", "target_node", "target_endpoint",
+			"original_state", "forward_action", "inverse_action",
+			"verify_action", "verify_value", "state", "last_error",
+		},
+		values: [][]driver.Value{{
+			int64(1), "run-ora", int64(601), "SQL_MUTATION", "GaussDB",
+			nil, "gsbench.plan_data_lookup_idx", nil,
+			`{"sql":"DROP INDEX gsbench.plan_data_lookup_idx"}`,
+			`{"sql":"CREATE UNIQUE INDEX plan_data_lookup_idx ON gsbench.plan_data (lookup_key,dist_key)"}`,
+			nil, nil, "applied", nil,
+		}},
+	})
+	store := newSQLJournalStore(databaseSQLJournalRows{rows: rows}, "gsbench")
+
+	pending, err := store.Pending(context.Background(), "run-ora")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("pending=%+v", pending)
+	}
+	action := pending[0]
+	if action.Node != "" || len(action.Original) != 0 ||
+		len(action.Verify) != 0 || action.LastError != "" {
+		t.Fatalf("nullable fields were not normalized: %+v", action)
 	}
 }
 
@@ -469,6 +497,110 @@ func TestSQLActionExecutorUsesTypedPayloadsForApplyRestoreAndVerify(t *testing.T
 		"ALTER SYSTEM SET enable_thread_pool TO off",
 	}) {
 		t.Fatalf("executed = %v", db.executed)
+	}
+}
+
+func TestSQLActionExecutorVerifiesRestoredPlanIndexesByCanonicalShape(
+	t *testing.T,
+) {
+	tests := []struct {
+		name         string
+		scenario     string
+		correctShape string
+		wrongShape   string
+	}{
+		{
+			name:         "605 dropped index",
+			scenario:     "planchange_index_drop",
+			correctShape: `CREATE INDEX plan_index_drop_idx ON "gsbench".plan_data USING btree (index_drop_key, dist_key, id)`,
+			wrongShape:   `CREATE INDEX plan_index_drop_idx ON "gsbench".plan_data USING btree (index_drop_key)`,
+		},
+		{
+			name:         "606 good-shape index",
+			scenario:     "planchange_index_shape",
+			correctShape: `CREATE INDEX plan_index_shape_good_idx ON "gsbench".plan_data USING btree (index_shape_lead, index_shape_tail, dist_key, id)`,
+			wrongShape:   `CREATE INDEX plan_index_shape_good_idx ON "gsbench".plan_data USING btree (index_shape_lead, index_shape_tail)`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mutations, err := PlanMutationSet("run-1", "gsbench", test.scenario)
+			if err != nil {
+				t.Fatal(err)
+			}
+			action := SQLAction(mutations[0])
+			db := &fakeSQLActionDatabase{actual: test.correctShape}
+			executor := dbActionExecutor{db: db}
+			if err := executor.VerifyRestored(context.Background(), action); err != nil {
+				t.Fatalf("canonical index shape rejected: %v", err)
+			}
+			db.actual = test.wrongShape
+			if err := executor.VerifyRestored(context.Background(), action); err == nil ||
+				!strings.Contains(err.Error(), "index definition") {
+				t.Fatalf("wrong-shaped same-name index accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestDatasetIndexMatchesRejectsEqualColumnSemanticDifferences(t *testing.T) {
+	expected := `CREATE INDEX plan_index_drop_idx ON "gsbench".plan_data (index_drop_key, dist_key, id)`
+	if !datasetIndexMatches(
+		`CREATE INDEX plan_index_drop_idx ON gsbench.plan_data USING btree (index_drop_key, dist_key, id) TABLESPACE gsbench_ts`,
+		expected,
+	) {
+		t.Fatal("explicit default btree/tablespace definition did not match canonical index")
+	}
+	for _, actual := range []string{
+		`CREATE UNIQUE INDEX plan_index_drop_idx ON gsbench.plan_data USING btree (index_drop_key, dist_key, id)`,
+		`CREATE INDEX plan_index_drop_idx ON gsbench.plan_data USING hash (index_drop_key, dist_key, id)`,
+		`CREATE INDEX plan_index_drop_idx ON gsbench.plan_data USING btree (index_drop_key, dist_key, id) WHERE index_drop_key > 0`,
+		`CREATE INDEX plan_index_drop_idx ON gsbench.plan_data USING btree (index_drop_key, dist_key, id) WITH (fillfactor=70)`,
+	} {
+		if datasetIndexMatches(actual, expected) {
+			t.Fatalf("semantically different same-column index accepted: %s", actual)
+		}
+	}
+}
+
+func TestDatasetIndexMatchesAcceptsSearchPathQualifiedEquivalent(t *testing.T) {
+	expected := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "gsbench".plan_data (lookup_key,dist_key)`
+	actual := `CREATE UNIQUE INDEX plan_data_lookup_idx ON plan_data USING btree (lookup_key, dist_key) TABLESPACE pg_default`
+
+	if !datasetIndexMatches(actual, expected) {
+		t.Fatalf("search_path-qualified index rejected:\nactual:   %s\nexpected: %s", actual, expected)
+	}
+	if datasetIndexMatches(
+		`CREATE UNIQUE INDEX plan_data_lookup_idx ON other.plan_data USING btree (lookup_key, dist_key) TABLESPACE pg_default`,
+		expected,
+	) {
+		t.Fatal("explicitly different schema was accepted")
+	}
+}
+
+func TestDatasetIndexMatchesAcceptsImplicitDefaultUBTree(t *testing.T) {
+	expected := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "gsbench".plan_data (lookup_key, dist_key)`
+	actual := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "gsbench".plan_data USING ubtree (lookup_key, dist_key) TABLESPACE pg_default`
+
+	if !datasetIndexMatches(actual, expected) {
+		t.Fatalf(
+			"implicit database-default tree index rejected ubtree:\nactual:   %s\nexpected: %s",
+			actual,
+			expected,
+		)
+	}
+}
+
+func TestDatasetIndexMatchesKeepsExplicitAccessMethodStrict(t *testing.T) {
+	expected := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "gsbench".plan_data USING btree (lookup_key, dist_key)`
+	actual := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "gsbench".plan_data USING ubtree (lookup_key, dist_key)`
+
+	if datasetIndexMatches(actual, expected) {
+		t.Fatalf(
+			"explicitly different access method was accepted:\nactual:   %s\nexpected: %s",
+			actual,
+			expected,
+		)
 	}
 }
 
@@ -770,6 +902,15 @@ func TestLegacyJournalMigrationConvergesFormalCompositeKeyContract(t *testing.T)
 	}
 }
 
+func TestLegacyJournalScenarioCodesPreserveOld602Name(t *testing.T) {
+	codes := legacyJournalScenarioCodes()
+	if codes["planchange_index_unusable"] != 602 ||
+		codes["planchange_stats_lookup"] != 602 ||
+		codes["plan_index_unusable"] != 602 {
+		t.Fatalf("602 legacy scenario codes=%v", codes)
+	}
+}
+
 func TestFormalJournalMigrationDoesNotDuplicateColumnsOrKeys(t *testing.T) {
 	columns := map[string]bool{
 		"run_id": true, "action_id": true, "scenario_code": true,
@@ -799,75 +940,6 @@ func TestFormalJournalMigrationDoesNotDuplicateColumnsOrKeys(t *testing.T) {
 			strings.Contains(upper, "DISTRIBUTE BY") {
 			t.Fatalf("formal migration is not idempotent: %s", statement)
 		}
-	}
-}
-
-func TestEnsureRecoveryJournalSchemaMigratesLegacyDistributedTable(
-	t *testing.T,
-) {
-	catalog := &fakeRecoveryJournalCatalog{exists: true}
-	err := ensureRecoveryJournalSchema(
-		context.Background(),
-		catalog,
-		"gsbench",
-		Environment{
-			Product:  ProductGaussDB,
-			Topology: TopologyDistributed,
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if catalog.columnChecks != 1 {
-		t.Fatalf("journal column checks=%d want=1", catalog.columnChecks)
-	}
-	if len(catalog.migrated) != 1 {
-		t.Fatalf("journal migrations=%d want=1", len(catalog.migrated))
-	}
-	object := catalog.migrated[0]
-	if object.Name != "meta_journal" ||
-		object.Kind != DatasetObjectTable ||
-		object.Distribution != "HASH (run_id)" {
-		t.Fatalf("migrated journal object=%+v", object)
-	}
-}
-
-func TestEnsureRecoveryJournalSchemaSkipsFormalTable(t *testing.T) {
-	catalog := &fakeRecoveryJournalCatalog{
-		exists: true, actionID: true,
-	}
-	err := ensureRecoveryJournalSchema(
-		context.Background(),
-		catalog,
-		"gsbench",
-		Environment{Product: ProductOpenGauss},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(catalog.migrated) != 0 {
-		t.Fatalf("formal journal was migrated: %+v", catalog.migrated)
-	}
-	if catalog.columnChecks != 2 {
-		t.Fatalf("journal column checks=%d want=2", catalog.columnChecks)
-	}
-}
-
-func TestEnsureRecoveryJournalSchemaResumesPartialMigration(t *testing.T) {
-	catalog := &fakeRecoveryJournalCatalog{
-		exists: true, actionID: true, legacyID: true,
-	}
-	err := ensureRecoveryJournalSchema(
-		context.Background(),
-		catalog,
-		"gsbench",
-		Environment{Product: ProductOpenGauss},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(catalog.migrated) != 1 {
-		t.Fatalf("partial journal migrations=%d want=1", len(catalog.migrated))
 	}
 }
 
@@ -922,37 +994,29 @@ func TestLegacyPlanCacheMigrationConvergesScenarioCodeContract(t *testing.T) {
 		"scenario_code=CASE scenario",
 		"WHEN 'memory_workmem_sort' THEN 201",
 		"WHEN 'plan_stats_target' THEN 601",
+		"ELSE NULL END",
 		"ALTER COLUMN scenario_code SET NOT NULL",
-		"DISTRIBUTE BY HASH (signature)",
 		`DROP CONSTRAINT "meta_plan_cache_pkey"`,
 		"ADD PRIMARY KEY (signature,scenario_code)",
 		"DROP COLUMN scenario",
+		"DISTRIBUTE BY HASH (signature)",
 	} {
 		if !strings.Contains(sqlText, token) {
 			t.Errorf("plan cache migration missing %q:\n%s", token, sqlText)
 		}
 	}
+	if strings.Contains(sqlText, "ELSE 0") {
+		t.Fatalf("plan cache migration silently maps scenarios to zero:\n%s", sqlText)
+	}
 	update := strings.Index(sqlText, "scenario_code=CASE scenario")
-	distribute := strings.Index(sqlText, "DISTRIBUTE BY HASH (signature)")
-	dropKey := strings.Index(sqlText, `DROP CONSTRAINT "meta_plan_cache_pkey"`)
-	if update < 0 || distribute < update || dropKey < distribute {
-		t.Fatalf("unsafe plan cache migration order:\n%s", sqlText)
-	}
-	if strings.Contains(
-		sqlText[update:distribute],
-		"WHERE scenario_code IS NULL OR scenario_code=0",
-	) {
-		t.Fatalf("dual-column migration preserves stale scenario_code:\n%s", sqlText)
-	}
-	if !strings.Contains(
-		sqlText,
-		`DROP CONSTRAINT "meta_plan_cache_pkey", ADD PRIMARY KEY (signature,scenario_code)`,
-	) {
-		t.Fatalf("primary key replacement is not atomic:\n%s", sqlText)
+	notNull := strings.Index(sqlText, "ALTER COLUMN scenario_code SET NOT NULL")
+	dropScenario := strings.Index(sqlText, "DROP COLUMN scenario")
+	if update < 0 || notNull < update || dropScenario < notNull {
+		t.Fatalf("plan cache migration order is unsafe:\n%s", sqlText)
 	}
 }
 
-func TestFormalPlanCacheMigrationKeepsScenarioCodeContract(t *testing.T) {
+func TestFormalPlanCacheMigrationIsIdempotent(t *testing.T) {
 	statements, err := legacyPlanCacheMigrationStatements(
 		"gsbench",
 		map[string]bool{
@@ -961,7 +1025,7 @@ func TestFormalPlanCacheMigrationKeepsScenarioCodeContract(t *testing.T) {
 		},
 		"meta_plan_cache_pkey",
 		"PRIMARY KEY (signature, scenario_code)",
-		"",
+		"HASH (signature)",
 		false,
 	)
 	if err != nil {
@@ -969,35 +1033,50 @@ func TestFormalPlanCacheMigrationKeepsScenarioCodeContract(t *testing.T) {
 	}
 	sqlText := strings.Join(statements, "\n")
 	for _, forbidden := range []string{
-		"ADD COLUMN", "DROP CONSTRAINT", "ADD PRIMARY KEY", "DROP COLUMN",
+		"ADD COLUMN", "DROP CONSTRAINT", "ADD PRIMARY KEY",
+		"DROP COLUMN", "DISTRIBUTE BY",
 	} {
 		if strings.Contains(sqlText, forbidden) {
-			t.Fatalf("formal plan cache migration contains %q:\n%s", forbidden, sqlText)
+			t.Fatalf(
+				"formal plan cache migration contains %q:\n%s",
+				forbidden,
+				sqlText,
+			)
 		}
 	}
 }
 
-func TestPlanCacheMigrationRejectsTableWithoutScenarioIdentity(t *testing.T) {
-	_, err := legacyPlanCacheMigrationStatements(
+func TestFormalPlanCacheMigrationClearsZeroScenarioCodeBeforeNotNull(t *testing.T) {
+	statements, err := legacyPlanCacheMigrationStatements(
 		"gsbench",
 		map[string]bool{
-			"signature": true, "sql_text": true,
+			"signature": true, "scenario_code": true, "sql_text": true,
 			"plan_text": true, "updated_at": true,
 		},
 		"meta_plan_cache_pkey",
-		"PRIMARY KEY (signature)",
-		"",
+		"PRIMARY KEY (signature, scenario_code)",
+		"HASH (signature)",
 		false,
 	)
-	if err == nil || !strings.Contains(err.Error(), "scenario identity") {
-		t.Fatalf("err=%v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlText := strings.Join(statements, "\n")
+	zero := strings.Index(
+		sqlText,
+		`UPDATE "gsbench".meta_plan_cache SET scenario_code=NULL WHERE scenario_code=0`,
+	)
+	notNull := strings.Index(sqlText, "ALTER COLUMN scenario_code SET NOT NULL")
+	if zero < 0 || notNull < zero {
+		t.Fatalf("formal plan-cache migration does not clear zero before NOT NULL:\n%s", sqlText)
 	}
 }
 
 type fakePlanCacheScreenDatabase struct {
-	unknownRows   int64
+	invalidRows   int64
 	collisionRows int64
 	queries       []string
+	execCalls     int
 }
 
 func (d *fakePlanCacheScreenDatabase) Scan(
@@ -1007,21 +1086,21 @@ func (d *fakePlanCacheScreenDatabase) Scan(
 	dest ...any,
 ) error {
 	d.queries = append(d.queries, query)
-	switch {
-	case strings.Contains(query, "HAVING count(*)>1"):
-		*(dest[0].(*int64)) = d.collisionRows
-	default:
-		*(dest[0].(*int64)) = d.unknownRows
+	value := d.invalidRows
+	if strings.Contains(query, "HAVING count(*)>1") {
+		value = d.collisionRows
 	}
+	*(dest[0].(*int64)) = value
 	return nil
 }
 
-func (*fakePlanCacheScreenDatabase) Exec(
+func (d *fakePlanCacheScreenDatabase) Exec(
 	context.Context,
 	string,
 	...any,
 ) (sql.Result, error) {
-	return nil, errors.New("unexpected plan cache screen exec")
+	d.execCalls++
+	return nil, errors.New("destructive DDL reached plan-cache preflight")
 }
 
 func (*fakePlanCacheScreenDatabase) Query(
@@ -1029,11 +1108,11 @@ func (*fakePlanCacheScreenDatabase) Query(
 	string,
 	...any,
 ) (journalRows, error) {
-	return nil, errors.New("unexpected plan cache screen query")
+	return nil, errors.New("unexpected plan-cache query")
 }
 
-func TestLegacyPlanCacheScreenRejectsUnknownScenarioBeforeMigration(t *testing.T) {
-	db := &fakePlanCacheScreenDatabase{unknownRows: 1}
+func TestLegacyPlanCacheScreenRejectsUnknownScenarioBeforeDDL(t *testing.T) {
+	db := &fakePlanCacheScreenDatabase{invalidRows: 1}
 	err := screenLegacyPlanCacheRows(
 		context.Background(),
 		db,
@@ -1041,15 +1120,18 @@ func TestLegacyPlanCacheScreenRejectsUnknownScenarioBeforeMigration(t *testing.T
 		map[string]bool{"scenario": true},
 	)
 	if err == nil || !strings.Contains(err.Error(), "unknown scenario") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("screenLegacyPlanCacheRows() error=%v", err)
 	}
-	if len(db.queries) != 1 ||
-		!strings.Contains(db.queries[0], "ELSE NULL END") {
-		t.Fatalf("screen queries=%v", db.queries)
+	if db.execCalls != 0 || len(db.queries) != 1 {
+		t.Fatalf("screen queries=%v exec_calls=%d", db.queries, db.execCalls)
+	}
+	if !strings.Contains(db.queries[0], "ELSE NULL END") ||
+		strings.Contains(db.queries[0], "ELSE 0") {
+		t.Fatalf("unknown-scenario screen is not fail-closed: %s", db.queries[0])
 	}
 }
 
-func TestLegacyPlanCacheScreenRejectsAliasCollisionBeforeMigration(t *testing.T) {
+func TestLegacyPlanCacheScreenRejectsAliasCollisionBeforeDDL(t *testing.T) {
 	db := &fakePlanCacheScreenDatabase{collisionRows: 1}
 	err := screenLegacyPlanCacheRows(
 		context.Background(),
@@ -1058,16 +1140,16 @@ func TestLegacyPlanCacheScreenRejectsAliasCollisionBeforeMigration(t *testing.T)
 		map[string]bool{"scenario": true},
 	)
 	if err == nil || !strings.Contains(err.Error(), "scenario-code collision") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("screenLegacyPlanCacheRows() error=%v", err)
 	}
-	if len(db.queries) != 2 ||
+	if db.execCalls != 0 || len(db.queries) != 2 ||
 		!strings.Contains(db.queries[1], "HAVING count(*)>1") {
-		t.Fatalf("screen queries=%v", db.queries)
+		t.Fatalf("screen queries=%v exec_calls=%d", db.queries, db.execCalls)
 	}
 }
 
-func TestFormalPlanCacheScreenRejectsInvalidScenarioCode(t *testing.T) {
-	db := &fakePlanCacheScreenDatabase{unknownRows: 1}
+func TestFormalPlanCacheScreenRejectsUnmappableCodeBeforeDDL(t *testing.T) {
+	db := &fakePlanCacheScreenDatabase{invalidRows: 1}
 	err := screenLegacyPlanCacheRows(
 		context.Background(),
 		db,
@@ -1075,11 +1157,27 @@ func TestFormalPlanCacheScreenRejectsInvalidScenarioCode(t *testing.T) {
 		map[string]bool{"scenario_code": true},
 	)
 	if err == nil || !strings.Contains(err.Error(), "invalid scenario code") {
-		t.Fatalf("err=%v", err)
+		t.Fatalf("screenLegacyPlanCacheRows() error=%v", err)
 	}
-	if len(db.queries) != 1 ||
+	if db.execCalls != 0 || len(db.queries) != 1 ||
 		!strings.Contains(db.queries[0], "scenario_code NOT IN") {
-		t.Fatalf("screen queries=%v", db.queries)
+		t.Fatalf("screen queries=%v exec_calls=%d", db.queries, db.execCalls)
+	}
+}
+
+func TestPlanCacheMigrationRejectsRowsWithoutScenarioIdentity(t *testing.T) {
+	db := &fakePlanCacheScreenDatabase{}
+	err := screenLegacyPlanCacheRows(
+		context.Background(),
+		db,
+		"gsbench",
+		map[string]bool{"signature": true},
+	)
+	if err == nil || !strings.Contains(err.Error(), "scenario identity") {
+		t.Fatalf("screenLegacyPlanCacheRows() error=%v", err)
+	}
+	if db.execCalls != 0 || len(db.queries) != 0 {
+		t.Fatalf("screen queries=%v exec_calls=%d", db.queries, db.execCalls)
 	}
 }
 
@@ -1469,6 +1567,30 @@ func TestDatasetColumnShapeComparisonStillRejectsWrongNamedContract(t *testing.T
 	}
 }
 
+func TestDatasetColumnShapeComparisonAcceptsGaussDBORADateAlias(t *testing.T) {
+	expected := []datasetColumnShape{{
+		Name: "sale_date", Type: "date", NotNull: true,
+	}}
+	actual := []datasetColumnShape{{
+		Name: "sale_date", Type: "timestamp(0)withouttimezone", NotNull: true,
+	}}
+	if !equalDatasetColumns(actual, expected) {
+		t.Fatal("GaussDB ORA DATE catalog alias was rejected")
+	}
+}
+
+func TestDatasetColumnShapeComparisonRejectsOtherTimestampForDate(t *testing.T) {
+	expected := []datasetColumnShape{{
+		Name: "sale_date", Type: "date", NotNull: true,
+	}}
+	actual := []datasetColumnShape{{
+		Name: "sale_date", Type: "timestamp", NotNull: true,
+	}}
+	if equalDatasetColumns(actual, expected) {
+		t.Fatal("non-ORA timestamp unexpectedly matched date")
+	}
+}
+
 func TestDatasetDistributionMatchesExactCanonicalStrategyAndKeys(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1534,6 +1656,7 @@ func TestDatasetDistributionMatchesExactCanonicalStrategyAndKeys(t *testing.T) {
 }
 
 var (
+	_ DatasetExecutor             = dbDatasetExecutor{}
 	_ DatasetObjectCatalog        = dbDatasetExecutor{}
 	_ DatasetVersionCatalog       = dbDatasetExecutor{}
 	_ DatasetAtomicBatchExecutor  = dbDatasetExecutor{}

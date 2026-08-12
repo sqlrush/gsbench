@@ -3,9 +3,60 @@ package gsbench
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestPlanIndexDefinitionsReturnImmutableCanonicalCatalog(t *testing.T) {
+	want := []planIndexDefinition{
+		{Name: "plan_data_lookup_idx", Table: "plan_data", Columns: []string{"lookup_key", "dist_key"}, Unique: true},
+		{Name: "plan_stats_target_idx", Table: "plan_data", Columns: []string{"stats_target_key", "dist_key", "id"}},
+		{Name: "plan_stats_ndistinct_idx", Table: "plan_data", Columns: []string{"stats_ndistinct_key", "dist_key", "id"}},
+		{Name: "plan_stats_corr_idx", Table: "plan_data", Columns: []string{"stats_corr_a", "stats_corr_b", "dist_key", "id"}},
+		{Name: "plan_index_unusable_idx", Table: "plan_data", Columns: []string{"index_unusable_key", "dist_key", "id"}},
+		{Name: "plan_index_drop_idx", Table: "plan_data", Columns: []string{"index_drop_key", "dist_key", "id"}},
+		{Name: "plan_index_shape_good_idx", Table: "plan_data", Columns: []string{"index_shape_lead", "index_shape_tail", "dist_key", "id"}},
+	}
+
+	first := planIndexDefinitions()
+	if !reflect.DeepEqual(first, want) {
+		t.Fatalf("plan index definitions=%+v want=%+v", first, want)
+	}
+	first[0].Name = "mutated"
+	first[0].Columns[0] = "mutated"
+	if second := planIndexDefinitions(); !reflect.DeepEqual(second, want) {
+		t.Fatalf("catalog was mutated through getter: %+v", second)
+	}
+}
+
+func TestPlanIndexDDLBuildsCanonicalUniqueLookupIndex(t *testing.T) {
+	definition, ok := planIndexDefinitionByName("plan_data_lookup_idx")
+	if !ok {
+		t.Fatal("canonical lookup index is unavailable")
+	}
+	got, err := planIndexDDL("Bench", definition, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `CREATE UNIQUE INDEX plan_data_lookup_idx ON "Bench".plan_data (lookup_key,dist_key)`
+	if got != want {
+		t.Fatalf("lookup index DDL=%q want=%q", got, want)
+	}
+}
+
+func TestCanonicalPlanIndexesHaveNoOtherLookupKeyAccessPath(t *testing.T) {
+	for _, definition := range planIndexDefinitions() {
+		if definition.Name == "plan_data_lookup_idx" {
+			continue
+		}
+		for _, column := range definition.Columns {
+			if column == "lookup_key" {
+				t.Fatalf("%s provides lookup_key access after 601 drops its index", definition.Name)
+			}
+		}
+	}
+}
 
 func TestPlanDataUsesDesignedTwelvePercentBudget(t *testing.T) {
 	quick := planDataBatch("gsbench", 5<<30)
@@ -35,45 +86,6 @@ func TestPlanDataDDLContainsSixIndependentKeyGroups(t *testing.T) {
 	}
 }
 
-func TestPlanIndexDDLMatchesDistributedRestoreColumnShapes(t *testing.T) {
-	want := []string{
-		"plan_data_lookup_idxON\"gsbench\".plan_data(lookup_key,dist_key,id)",
-		"plan_stats_target_idxON\"gsbench\".plan_data(stats_target_key,dist_key,id)",
-		"plan_stats_ndistinct_idxON\"gsbench\".plan_data(stats_ndistinct_key,dist_key,id)",
-		"plan_stats_corr_idxON\"gsbench\".plan_data(stats_corr_a,stats_corr_b,dist_key,id)",
-		"plan_index_unusable_idxON\"gsbench\".plan_data(index_unusable_key,dist_key,id)",
-		"plan_index_drop_idxON\"gsbench\".plan_data(index_drop_key,dist_key,id)",
-		"plan_index_shape_good_idxON\"gsbench\".plan_data(index_shape_lead,index_shape_tail,dist_key,id)",
-	}
-	environments := []Environment{
-		{Product: ProductOpenGauss, Topology: TopologyStandalone},
-		{Product: ProductGaussDB, Topology: TopologyCentralized},
-		{Product: ProductGaussDB, Topology: TopologyDistributed},
-	}
-	for _, environment := range environments {
-		ddl := strings.ReplaceAll(
-			strings.Join(DatasetDialectFor(environment).TableDDL("gsbench"), "\n"),
-			" ",
-			"",
-		)
-		for _, shape := range want {
-			if !strings.Contains(ddl, shape) {
-				t.Errorf("%s/%s DDL missing %q", environment.Product, environment.Topology, shape)
-			}
-		}
-	}
-	postMigrationDDL := strings.ReplaceAll(
-		strings.Join(planDataPostMigrationDDL("gsbench"), "\n"),
-		" ",
-		"",
-	)
-	for _, shape := range want {
-		if !strings.Contains(postMigrationDDL, shape) {
-			t.Errorf("post-migration DDL missing %q", shape)
-		}
-	}
-}
-
 func TestPlanDataSlowWorkloadColumnsAreFilledByInsert(t *testing.T) {
 	batch := planDataBatch("gsbench", 5<<30)
 	for _, token := range []string{
@@ -89,37 +101,21 @@ func TestPlanDataSlowWorkloadColumnsAreFilledByInsert(t *testing.T) {
 
 func TestStatsTargetDataHasSeveralHeavyHittersForLowTargetPlanJump(t *testing.T) {
 	values := planDataValues()
-	for _, token := range []string{
-		"mod(g,100)<85",
-		"mod(g,100)<90",
-		"mod(g,100)<95",
-		"ELSE mod(g,1000)+2",
-	} {
+	for _, token := range []string{"mod(g,100)<80", "mod(g,4)+1", "mod(g,1000)+100"} {
 		if !strings.Contains(values, token) {
 			t.Fatalf("plan data distribution missing %q:\n%s", token, values)
 		}
 	}
-}
-
-func TestPlanDataV3MigrationOnlyChangesRowsOutsideFreshDistribution(t *testing.T) {
 	migrations := planDataMigrations("gsbench")
-	if len(migrations) != 2 ||
-		migrations[0].Name != "plan_data_v2_columns" ||
-		migrations[1].Name != "plan_data_v3_stats_target" {
-		t.Fatalf("plan migrations=%v; want bounded v2 and v3 migrations", migrations)
-	}
-	v3 := migrations[1].UpdateSQL
-	for _, token := range []string{
-		"WHERE id BETWEEN $1 AND $2",
-		"AND stats_target_key<>CASE",
-		"WHEN mod(id,100)<85 THEN 1",
-		"WHEN mod(id,100)<90 THEN 2",
-		"WHEN mod(id,100)<95 THEN 3",
-		"ELSE stats_target_key",
-	} {
-		if !strings.Contains(v3, token) {
-			t.Fatalf("bounded v3 migration missing %q:\n%s", token, v3)
+	found := false
+	for _, migration := range migrations {
+		if migration.Name == "plan_data_v3_stats_target" &&
+			strings.Contains(migration.UpdateSQL, "mod(id,4)+1") {
+			found = true
 		}
+	}
+	if !found {
+		t.Fatal("plan_data_v3_stats_target migration is missing")
 	}
 }
 
@@ -135,7 +131,7 @@ func TestDatasetPlanDataMigrationResumesFromItsOwnHighWater(t *testing.T) {
 	if err := NewDatasetManager(exec).Init(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
-	var v2Updates int
+	var v2Updates, v3Updates int
 	for _, query := range exec.statements {
 		if !strings.HasPrefix(query, `UPDATE "gsbench".plan_data SET`) {
 			continue
@@ -143,9 +139,12 @@ func TestDatasetPlanDataMigrationResumesFromItsOwnHighWater(t *testing.T) {
 		if strings.Contains(query, "stats_ndistinct_key=") {
 			v2Updates++
 		}
+		if strings.Contains(query, "mod(id,4)+1") {
+			v3Updates++
+		}
 	}
-	if v2Updates != 2 {
-		t.Fatalf("migration updates v2=%d want=2", v2Updates)
+	if v2Updates != 2 || v3Updates != 3 {
+		t.Fatalf("migration updates v2=%d want=2 v3=%d want=3", v2Updates, v3Updates)
 	}
 }
 

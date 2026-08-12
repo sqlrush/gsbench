@@ -15,13 +15,37 @@ func explainLiteral(ctx context.Context, db *Database, sqlText string) (string, 
 		return "", err
 	}
 	defer rows.Close()
+	return scanExplainRows(rows.Rows)
+}
+
+func scanExplainRows(rows *sql.Rows) (string, error) {
+	columns, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	values := make([]any, len(columns))
+	destinations := make([]any, len(columns))
+	for index := range values {
+		destinations[index] = &values[index]
+	}
+
 	var lines []string
 	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
+		if err := rows.Scan(destinations...); err != nil {
 			return "", err
 		}
-		lines = append(lines, line)
+		fields := make([]string, len(values))
+		for index, value := range values {
+			switch value := value.(type) {
+			case nil:
+				fields[index] = "NULL"
+			case []byte:
+				fields[index] = string(value)
+			default:
+				fields[index] = fmt.Sprint(value)
+			}
+		}
+		lines = append(lines, strings.Join(fields, "\t"))
 	}
 	if err := rows.Err(); err != nil {
 		return "", err
@@ -93,35 +117,25 @@ func NewPlanChangeScenario(def PlanScenarioDefinition, coordinator *PlanCoordina
 	return &PlanChangeScenario{def: def, coordinator: coordinator}
 }
 
-func minimumPlanDataRows(profile string) int64 {
-	if profile == "stress" {
-		return 10_000_000
-	}
-	return planDataMinRows
-}
-
-func defaultPlanMinimum(code ScenarioCode) float64 {
-	if code == 601 {
-		return 1.5
-	}
-	return 2
-}
-
 func (s *PlanChangeScenario) Code() ScenarioCode { return s.def.Code }
 func (s *PlanChangeScenario) Name() string       { return s.def.Name }
 
+func minimumPlanDataRows(string) int64 {
+	return planDataMinRows
+}
+
 func (s *PlanChangeScenario) Prepare(ctx context.Context, rt *Runtime) error {
 	if err := validatePlanCapability(s.Name(), rt.Capabilities); err != nil {
-		return err
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "capability", Object: "plan_scenario",
+			Actual: err.Error(), Expected: "catalog_capability_available",
+			Impact: "scenario_will_attempt_execution",
+		})
 	}
-	// On the legacy four-heavy-hitter distribution, 601 still produces a
-	// deterministic Seq Scan -> Bitmap Heap Scan jump, but the bounded
-	// one-million-row quick dataset regresses by about 1.5x rather than 2x.
-	defaultMinimum := defaultPlanMinimum(s.Code())
 	s.minimum = runtimeFloat(rt, "scenario."+s.Name()+".minimum_slowdown",
 		runtimeFloat(rt, "scenario.plan_change.minimum_slowdown",
-			runtimeFloat(rt, "scenario.plan_regression.minimum_slowdown",
-				defaultMinimum)))
+			runtimeFloat(rt, "scenario.plan_regression.minimum_slowdown", 2)))
 	s.samples = runtimeInt(rt, "scenario."+s.Name()+".samples",
 		runtimeInt(rt, "scenario.plan_change.samples", 5))
 	s.workers = runtimeInt(rt, "scenario."+s.Name()+".workers",
@@ -129,23 +143,32 @@ func (s *PlanChangeScenario) Prepare(ctx context.Context, rt *Runtime) error {
 	if s.workers < 1 {
 		s.workers = 1
 	}
-	if maximum := rt.Config.Safety.MaxWorkers; maximum > 0 && s.workers > maximum {
-		s.workers = maximum
-	}
-
 	minimumRows := minimumPlanDataRows(rt.Config.Run.Profile)
+	quotedSchema, ok := quoteDatasetSchema(rt.Config.Data.Schema)
+	if !ok {
+		return fmt.Errorf("unsafe schema %q", rt.Config.Data.Schema)
+	}
 	var rows int64
 	if err := rt.Database.Scan(ctx,
-		"SELECT high_water FROM "+rt.Config.Data.Schema+
+		"SELECT high_water FROM "+quotedSchema+
 			".meta_batches WHERE table_name='plan_data'",
 		nil, &rows); err != nil {
-		return fmt.Errorf("read plan_data high-water: %w", err)
+		rows = -1
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "data_volume_probe", Object: "plan_data",
+			Actual: err.Error(), Expected: "high_water_visible",
+			Impact: "scenario_continues_without_row_count_evidence",
+		})
 	}
-	if rows < minimumRows {
-		return fmt.Errorf(
-			"plan_data has %d rows; need at least %d for profile %s; run gsbench init",
-			rows, minimumRows, rt.Config.Run.Profile,
-		)
+	if rows >= 0 && rows < minimumRows {
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "data_volume", Object: "plan_data",
+			Actual:   fmt.Sprintf("rows=%d", rows),
+			Expected: fmt.Sprintf("rows>=%d", minimumRows),
+			Impact:   "plan_change_may_be_less_visible",
+		})
 	}
 
 	if len(s.def.Candidates) == 0 {
@@ -167,7 +190,13 @@ func (s *PlanChangeScenario) Prepare(ctx context.Context, rt *Runtime) error {
 	for _, sqlText := range s.def.Candidates {
 		observation, err := ObserveLiteralPlan(ctx, rt.Database, sqlText, s.samples)
 		if err != nil {
-			return fmt.Errorf("observe baseline candidate: %w", err)
+			runtimeWarn(rt, PrecheckWarning{
+				ScenarioCode: s.Code(), Scenario: s.Name(),
+				Check: "baseline_plan_probe", Object: sqlText,
+				Actual: err.Error(), Expected: "baseline_plan_visible",
+				Impact: "fault_continues_without_plan_evidence",
+			})
+			continue
 		}
 		s.baselines = append(s.baselines, observation)
 	}
@@ -193,24 +222,37 @@ func (s *PlanChangeScenario) Ramp(ctx context.Context, rt *Runtime) error {
 }
 
 func (s *PlanChangeScenario) Hold(ctx context.Context, rt *Runtime) error {
+	if len(s.baselines) == 0 {
+		runtimeWarn(rt, PrecheckWarning{
+			ScenarioCode: s.Code(), Scenario: s.Name(),
+			Check: "fault_plan_probe", Object: "all_candidates",
+			Actual: "baseline_unavailable", Expected: "plan_change_visible",
+			Impact: "fault_is_retained_for_manual_observation",
+		})
+		return nil
+	}
 	changedPlans := make(map[string]string, len(s.baselines))
 	for _, baseline := range s.baselines {
 		planText, err := explainLiteral(ctx, rt.Database, baseline.SQL)
 		if err != nil {
-			return err
+			runtimeWarn(rt, PrecheckWarning{
+				ScenarioCode: s.Code(), Scenario: s.Name(),
+				Check: "fault_plan_probe", Object: baseline.SQL,
+				Actual: err.Error(), Expected: "changed_plan_visible",
+				Impact: "fault_is_retained_for_manual_observation",
+			})
+			continue
 		}
 		changedPlans[baseline.SQL] = planText
+	}
+	if len(changedPlans) == 0 {
+		return nil
 	}
 	baseline, _, err := SelectChangedCandidate(s.baselines, changedPlans)
 	if err != nil {
 		return err
 	}
 	s.baseline = baseline
-	if rt.PlanPreflight != nil {
-		if err := rt.PlanPreflight(ctx, s.Name(), []string{baseline.SQL}); err != nil {
-			return fmt.Errorf("refresh changed workload plan: %w", err)
-		}
-	}
 	s.changed, err = ObserveLiteralPlan(ctx, rt.Database, baseline.SQL, s.samples)
 	if err != nil {
 		return err

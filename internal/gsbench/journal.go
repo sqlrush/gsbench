@@ -39,12 +39,15 @@ type Mutation struct {
 	Original   string
 	ForwardSQL string
 	InverseSQL string
-	// InverseSessionSQL is used when restoring a fault requires several
-	// statements to run on one database session. InverseSQL remains the
-	// human-readable primary statement for compatibility.
+	// InverseSessionSQL restores state with statements that must share one
+	// database session. InverseSQL remains the readable primary statement.
 	InverseSessionSQL []string
 	VerifySQL         string
 	VerifyValue       string
+	// SkipInverseWhenRestored is reserved for inverse operations that are not
+	// safe to execute when the forward action never ran (for example CREATE
+	// INDEX when the original index is still present).
+	SkipInverseWhenRestored bool
 }
 
 // JournalEntry remains as a source-compatibility data shape for callers that
@@ -57,9 +60,10 @@ type JournalEntry struct {
 }
 
 type Journal struct {
-	store         ActionStore
-	exec          ActionExecutor
-	targetProduct Product
+	store             ActionStore
+	exec              ActionExecutor
+	targetProduct     Product
+	validationEnabled bool
 }
 
 func NewJournal(
@@ -67,7 +71,20 @@ func NewJournal(
 	exec ActionExecutor,
 	targetProduct ...Product,
 ) *Journal {
-	journal := &Journal{store: store, exec: exec}
+	return NewJournalWithValidation(store, exec, true, targetProduct...)
+}
+
+func NewJournalWithValidation(
+	store ActionStore,
+	exec ActionExecutor,
+	validationEnabled bool,
+	targetProduct ...Product,
+) *Journal {
+	journal := &Journal{
+		store:             store,
+		exec:              exec,
+		validationEnabled: validationEnabled,
+	}
 	if len(targetProduct) != 0 {
 		journal.targetProduct = targetProduct[0]
 	}
@@ -150,6 +167,23 @@ func (j *Journal) restoreActions(ctx context.Context, actions []Action) error {
 		}
 		if !claimed {
 			continue
+		}
+		// A crash can leave a skip-marked action planned before the forward
+		// mutation, or restoring/restore_failed after its inverse completed but
+		// before the restored state was persisted. When baseline verification
+		// already succeeds, repeating that non-idempotent inverse would create a
+		// new mutation instead of restoring one.
+		if actionSkipsPlannedInverseWhenRestored(action) {
+			if err := j.exec.VerifyRestored(ctx, action); err == nil {
+				if err := j.setActionState(
+					ctx, action, MutationRestored, "",
+				); err != nil {
+					errs = append(errs, fmt.Errorf(
+						"mark action %d restored: %w", action.Sequence, err,
+					))
+				}
+				continue
+			}
 		}
 		if err := j.exec.Restore(ctx, action); err != nil {
 			errs = append(errs, j.markRestoreFailed(ctx, action, "restore", err))

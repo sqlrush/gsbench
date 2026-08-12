@@ -5,19 +5,50 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func datasetConfig(profile string, maxGB int) BenchConfig {
 	return BenchConfig{
-		Run:  RunConfig{Profile: profile},
-		Data: DataConfig{Schema: "gsbench", MaxSizeGB: maxGB, MinFreeDiskPercent: 20, ReuseExisting: true},
+		Run:    RunConfig{Profile: profile, ValidationEnabled: true},
+		Data:   DataConfig{Schema: "gsbench", MaxSizeGB: maxGB, MinFreeDiskPercent: 20, ReuseExisting: true},
+		Safety: SafetyConfig{ProfileCapGB: 256},
 	}
 }
 
 func testDatasetEnvironment() Environment {
 	return Environment{Product: ProductOpenGauss, Topology: TopologyStandalone}
+}
+
+func TestParseDatasetObjectRecognizesPlainAndUniqueIndexes(t *testing.T) {
+	for _, test := range []struct {
+		statement string
+		name      string
+	}{
+		{
+			statement: `CREATE INDEX plain_idx ON "Bench".plan_data (lookup_key)`,
+			name:      "plain_idx",
+		},
+		{
+			statement: `CREATE UNIQUE INDEX plan_data_lookup_idx ON "Bench".plan_data (lookup_key,dist_key)`,
+			name:      "plan_data_lookup_idx",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			object, err := parseDatasetObject(test.statement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := DatasetObject{
+				Kind: DatasetObjectIndex, Name: test.name, DDL: test.statement,
+			}
+			if !reflect.DeepEqual(object, want) {
+				t.Fatalf("object=%+v want=%+v", object, want)
+			}
+		})
+	}
 }
 
 type guardedDatasetExecutor struct {
@@ -36,12 +67,19 @@ func TestDatasetChecksDiskCapacityBetweenBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec := &guardedDatasetExecutor{recordingDatasetExecutor: recordingDatasetExecutor{completed: map[string]int64{}}}
-	err = NewDatasetManager(exec).Init(context.Background(), plan)
-	if err == nil || !strings.Contains(err.Error(), "disk safety") {
-		t.Fatalf("err=%v", err)
+	var reports []string
+	err = NewDatasetManager(exec, func(format string, args ...any) {
+		reports = append(reports, fmt.Sprintf(format, args...))
+	}).Init(context.Background(), plan)
+	if err != nil {
+		t.Fatalf("advisory disk threshold blocked init: %v", err)
 	}
-	if exec.checks != 1 {
-		t.Fatalf("capacity checks=%d", exec.checks)
+	if exec.checks < 2 {
+		t.Fatalf("capacity checks=%d, want repeated advisory checks", exec.checks)
+	}
+	if !strings.Contains(strings.Join(reports, "\n"), "PRECHECK_WARN") ||
+		!strings.Contains(strings.Join(reports, "\n"), "disk_safety_threshold_reached") {
+		t.Fatalf("reports=%v", reports)
 	}
 }
 
@@ -71,29 +109,29 @@ func TestDatasetStressPlanDefaultsToAtMostTwentyGB(t *testing.T) {
 	}
 }
 
-func TestDatasetExplicitSizeOverridesProfileCap(t *testing.T) {
+func TestDatasetExplicitSizeIgnoresLegacyProfileCap(t *testing.T) {
 	cfg := datasetConfig("quick", 5)
 	cfg.Data.TargetBytes = 100 << 30
+	cfg.Safety.ProfileCapGB = 64
 	plan, err := PlanDataset(cfg, Capacity{TotalBytes: 1 << 40, FreeBytes: 1 << 40}, testDatasetEnvironment())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan.EstimatedBytes != 100<<30 {
-		t.Fatalf("estimated bytes=%d", plan.EstimatedBytes)
+	if err != nil || plan.EstimatedBytes != 100<<30 {
+		t.Fatalf("plan=%+v error=%v", plan, err)
 	}
 }
 
-func TestDatasetRejectsTargetAboveTwoTiB(t *testing.T) {
+func TestDatasetAllowsTargetAboveLegacyTwoTiBBoundary(t *testing.T) {
 	cfg := datasetConfig("quick", 5)
 	cfg.Data.TargetBytes = (2 << 40) + 1
-	if _, err := PlanDataset(cfg, Capacity{TotalBytes: 4 << 40, FreeBytes: 4 << 40}, testDatasetEnvironment()); err == nil {
-		t.Fatal("accepted dataset target above 2TiB")
+	plan, err := PlanDataset(cfg, Capacity{TotalBytes: 4 << 40, FreeBytes: 4 << 40}, testDatasetEnvironment())
+	if err != nil || plan.EstimatedBytes != (2<<40)+1 {
+		t.Fatalf("plan=%+v error=%v", plan, err)
 	}
 }
 
 func TestDatasetAcceptsExactTwoTiBBoundary(t *testing.T) {
 	cfg := datasetConfig("stress", 20)
 	cfg.Data.TargetBytes = 2 << 40
+	cfg.Safety.ProfileCapGB = 2048
 	plan, err := PlanDataset(
 		cfg,
 		Capacity{TotalBytes: 4 << 40, FreeBytes: 4 << 40},
@@ -107,15 +145,29 @@ func TestDatasetAcceptsExactTwoTiBBoundary(t *testing.T) {
 	}
 }
 
-func TestDatasetRejectsTargetBelowOneGiB(t *testing.T) {
+func TestDatasetReusePolicyRejectsExistingSchemaWithoutDroppingIt(t *testing.T) {
+	err := validateDatasetReusePolicy(false, true, "gsbench_e2e_20260801")
+	if err == nil || !strings.Contains(err.Error(), "cleanup --data") {
+		t.Fatalf("error=%v", err)
+	}
+	if err := validateDatasetReusePolicy(true, true, "gsbench_e2e_20260801"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateDatasetReusePolicy(false, false, "gsbench_e2e_20260801"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDatasetAllowsTargetBelowLegacyOneGiBBoundary(t *testing.T) {
 	cfg := datasetConfig("quick", 5)
 	cfg.Data.TargetBytes = (1 << 30) - 1
-	if _, err := PlanDataset(
+	plan, err := PlanDataset(
 		cfg,
 		Capacity{TotalBytes: 20 << 30, FreeBytes: 20 << 30},
 		Environment{Product: ProductOpenGauss, Topology: TopologyStandalone},
-	); err == nil {
-		t.Fatal("accepted dataset target below 1GiB")
+	)
+	if err != nil || plan.EstimatedBytes != (1<<30)-1 {
+		t.Fatalf("plan=%+v error=%v", plan, err)
 	}
 }
 
@@ -168,15 +220,29 @@ func TestDatasetPlanContainsNoIfNotExistsDDL(t *testing.T) {
 	}
 }
 
-func TestDatasetPlanFailsWhenSafeFreeSpaceIsTooSmall(t *testing.T) {
-	_, err := PlanDataset(datasetConfig("quick", 5), Capacity{TotalBytes: 100 << 30, FreeBytes: 15 << 30}, testDatasetEnvironment())
-	if err == nil {
-		t.Fatal("expected disk reserve error")
+func TestDatasetPlanReportsButDoesNotRejectInsufficientCapacity(t *testing.T) {
+	plan, err := PlanDataset(datasetConfig("quick", 5), Capacity{TotalBytes: 100 << 30, FreeBytes: 15 << 30}, testDatasetEnvironment())
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, field := range []string{"target=", "free=", "reserved=", "safe_available="} {
-		if !strings.Contains(err.Error(), field) {
-			t.Errorf("capacity diagnostic missing %q: %v", field, err)
-		}
+	if plan.EstimatedBytes != 5<<30 || plan.AvailableForData >= plan.EstimatedBytes {
+		t.Fatalf("capacity facts lost from plan: %+v", plan)
+	}
+}
+
+func TestDatasetPlanAllowsInsufficientCapacityWhenValidationDisabled(t *testing.T) {
+	cfg := datasetConfig("quick", 5)
+	cfg.Run.ValidationEnabled = false
+	plan, err := PlanDataset(
+		cfg,
+		Capacity{TotalBytes: 100 << 30, FreeBytes: 15 << 30},
+		testDatasetEnvironment(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.EstimatedBytes != 5<<30 {
+		t.Fatalf("estimated bytes=%d", plan.EstimatedBytes)
 	}
 }
 
@@ -199,6 +265,7 @@ func TestDatasetDDLIncludesEveryScenarioTable(t *testing.T) {
 
 type recordingDatasetExecutor struct {
 	statements          []string
+	events              []string
 	completed           map[string]int64
 	schemaExists        bool
 	schemaChecks        int
@@ -208,18 +275,63 @@ type recordingDatasetExecutor struct {
 
 type catalogDatasetExecutor struct {
 	recordingDatasetExecutor
-	existing  map[string]bool
-	validated []string
-	migrated  []string
-	events    []string
-	version   string
-	recorded  string
+	existing       map[string]bool
+	validationErrs map[string]error
+	validated      []string
+	migrated       []string
+	events         []string
+	version        string
+	recorded       string
 }
 
 type atomicDatasetExecutor struct {
 	recordingDatasetExecutor
 	applied []string
 	fail    error
+}
+
+type resumableDatasetExecutor struct {
+	catalogDatasetExecutor
+	failCustomerCreate bool
+	recordedVersions   []string
+}
+
+func (e *resumableDatasetExecutor) Exec(
+	_ context.Context,
+	query string,
+	_ ...any,
+) error {
+	e.statements = append(e.statements, query)
+	e.recordingDatasetExecutor.events = append(
+		e.recordingDatasetExecutor.events,
+		"exec:"+query,
+	)
+	switch {
+	case strings.HasPrefix(query, "CREATE SCHEMA "):
+		e.schemaExists = true
+	case strings.HasPrefix(query, `CREATE TABLE "gsbench".meta_dataset`):
+		e.existing["table:meta_dataset"] = true
+	case strings.HasPrefix(query, `CREATE TABLE "gsbench".customers`) &&
+		e.failCustomerCreate:
+		e.failCustomerCreate = false
+		return errors.New("injected customer table failure")
+	}
+	return nil
+}
+
+func (e *resumableDatasetExecutor) RecordDatasetVersion(
+	_ context.Context,
+	_ string,
+	version string,
+) error {
+	e.version = version
+	e.recorded = version
+	e.recordedVersions = append(e.recordedVersions, version)
+	e.recordingDatasetExecutor.events = append(
+		e.recordingDatasetExecutor.events,
+		"record-version:"+version,
+	)
+	return nil
 }
 
 func (e *atomicDatasetExecutor) ApplyDatasetBatch(
@@ -229,6 +341,7 @@ func (e *atomicDatasetExecutor) ApplyDatasetBatch(
 	start, end int64,
 	version string,
 ) error {
+	e.events = append(e.events, "batch:"+batch.Table)
 	e.applied = append(e.applied, fmt.Sprintf(
 		"%s:%s:%d-%d:%s", schema, batch.Table, start, end, version,
 	))
@@ -257,7 +370,7 @@ func (e *catalogDatasetExecutor) ValidateDatasetObject(
 ) error {
 	e.validated = append(e.validated, object.Name)
 	e.events = append(e.events, "validate:"+object.Name)
-	return nil
+	return e.validationErrs[string(object.Kind)+":"+object.Name]
 }
 
 func (e *catalogDatasetExecutor) DatasetVersion(context.Context, string) (string, error) {
@@ -271,6 +384,7 @@ func (e *catalogDatasetExecutor) RecordDatasetVersion(_ context.Context, _ strin
 
 func (e *recordingDatasetExecutor) Exec(_ context.Context, query string, _ ...any) error {
 	e.statements = append(e.statements, query)
+	e.events = append(e.events, "exec:"+query)
 	if strings.HasPrefix(query, "CREATE SCHEMA ") && e.createSchemaErr != nil {
 		return e.createSchemaErr
 	}
@@ -424,6 +538,281 @@ func TestDatasetInitRechecksSchemaAfterConcurrentCreate(t *testing.T) {
 	}
 }
 
+func TestDatasetInitRejectsPreexistingSchemaWithoutOwnershipBeforeDDL(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{
+			`CREATE TABLE "gsbench".meta_dataset (
+				key varchar(128) PRIMARY KEY,
+				value text NOT NULL,
+				updated_at timestamp NOT NULL DEFAULT current_timestamp
+			)`,
+			`CREATE TABLE "gsbench".meta_plan_cache (
+				signature varchar(128) NOT NULL,
+				scenario_code integer NOT NULL,
+				sql_text text NOT NULL,
+				plan_text text NOT NULL,
+				updated_at timestamp NOT NULL DEFAULT current_timestamp,
+				PRIMARY KEY(signature,scenario_code)
+			)`,
+		},
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed:    map[string]int64{},
+			schemaExists: true,
+		},
+		existing: map[string]bool{},
+	}
+
+	err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	)
+	if err == nil || !strings.Contains(err.Error(), "not owned by gsbench") {
+		t.Fatalf("Init() error=%v", err)
+	}
+	if len(exec.statements) != 0 || len(exec.migrated) != 0 {
+		t.Fatalf(
+			"unowned schema was mutated: statements=%v migrations=%v",
+			exec.statements,
+			exec.migrated,
+		)
+	}
+}
+
+func TestDatasetInitRejectsPreexistingMetaDatasetWithoutVersionBeforeDDL(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{`CREATE TABLE "gsbench".meta_dataset (
+			key varchar(128) PRIMARY KEY,
+			value text NOT NULL,
+			updated_at timestamp NOT NULL DEFAULT current_timestamp
+		)`},
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed:    map[string]int64{},
+			schemaExists: true,
+		},
+		existing: map[string]bool{"table:meta_dataset": true},
+	}
+
+	err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	)
+	if err == nil || !strings.Contains(err.Error(), "dataset_version ownership marker") {
+		t.Fatalf("Init() error=%v", err)
+	}
+	if len(exec.statements) != 0 || len(exec.migrated) != 0 {
+		t.Fatalf(
+			"untrusted meta_dataset was mutated: statements=%v migrations=%v",
+			exec.statements,
+			exec.migrated,
+		)
+	}
+}
+
+func TestDatasetInitRejectsEmptyExistingSchemaWithoutOwnership(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{`CREATE TABLE "gsbench".meta_dataset (
+			key varchar(128) PRIMARY KEY,
+			value text NOT NULL,
+			updated_at timestamp NOT NULL DEFAULT current_timestamp
+		)`},
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed:    map[string]int64{},
+			schemaExists: true,
+		},
+		existing: map[string]bool{},
+	}
+
+	err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	)
+	if err == nil || !strings.Contains(err.Error(), "not owned by gsbench") {
+		t.Fatalf("Init() error=%v", err)
+	}
+	if len(exec.statements) != 0 || len(exec.migrated) != 0 {
+		t.Fatalf(
+			"pre-existing empty schema was claimed: statements=%v migrations=%v",
+			exec.statements,
+			exec.migrated,
+		)
+	}
+}
+
+func TestDatasetInitBootstrapsSchemaCreatedByCurrentInit(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{`CREATE TABLE "gsbench".meta_dataset (
+			key varchar(128) PRIMARY KEY,
+			value text NOT NULL,
+			updated_at timestamp NOT NULL DEFAULT current_timestamp
+		)`},
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed: map[string]int64{},
+		},
+		existing: map[string]bool{},
+	}
+
+	if err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(exec.statements) < 2 ||
+		exec.statements[0] != `CREATE SCHEMA "gsbench"` ||
+		!strings.HasPrefix(exec.statements[1], `CREATE TABLE "gsbench".meta_dataset`) {
+		t.Fatalf("ownership bootstrap statements=%v", exec.statements)
+	}
+	if exec.recorded != datasetVersion {
+		t.Fatalf("recorded version=%q want=%q", exec.recorded, datasetVersion)
+	}
+}
+
+func TestDatasetInitDoesNotClaimSchemaCreatedConcurrently(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{`CREATE TABLE "gsbench".meta_dataset (
+			key varchar(128) PRIMARY KEY,
+			value text NOT NULL,
+			updated_at timestamp NOT NULL DEFAULT current_timestamp
+		)`},
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed:           map[string]int64{},
+			createSchemaErr:     errors.New("duplicate_schema"),
+			schemaExistsOnRetry: true,
+		},
+		existing: map[string]bool{},
+	}
+
+	err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	)
+	if err == nil || !strings.Contains(err.Error(), "not owned by gsbench") {
+		t.Fatalf("Init() error=%v", err)
+	}
+	for _, statement := range exec.statements {
+		if strings.HasPrefix(statement, "CREATE TABLE") {
+			t.Fatalf("concurrently-created schema was claimed: %s", statement)
+		}
+	}
+	if len(exec.migrated) != 0 {
+		t.Fatalf("concurrently-created schema was migrated: %v", exec.migrated)
+	}
+}
+
+func TestDatasetInitResumesAfterFailureFollowingOwnershipMarker(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{
+			`CREATE TABLE "gsbench".meta_dataset (
+				key varchar(128) PRIMARY KEY,
+				value text NOT NULL,
+				updated_at timestamp NOT NULL DEFAULT current_timestamp
+			)`,
+			`CREATE TABLE "gsbench".customers (
+				dist_key bigint NOT NULL,
+				id bigint NOT NULL,
+				PRIMARY KEY(dist_key,id)
+			)`,
+		},
+	}
+	exec := &resumableDatasetExecutor{
+		catalogDatasetExecutor: catalogDatasetExecutor{
+			recordingDatasetExecutor: recordingDatasetExecutor{
+				completed: map[string]int64{},
+			},
+			existing: map[string]bool{},
+		},
+		failCustomerCreate: true,
+	}
+	manager := NewDatasetManagerWithValidation(exec, false)
+
+	err := manager.Init(context.Background(), plan)
+	if err == nil || !strings.Contains(err.Error(), "injected customer table failure") {
+		t.Fatalf("first Init() error=%v", err)
+	}
+	if !reflect.DeepEqual(exec.recordedVersions, []string{datasetVersion}) {
+		t.Fatalf("versions after interrupted init=%v", exec.recordedVersions)
+	}
+	markerAt, customerAt := -1, -1
+	for index, event := range exec.recordingDatasetExecutor.events {
+		if event == "record-version:"+datasetVersion && markerAt < 0 {
+			markerAt = index
+		}
+		if strings.HasPrefix(event, `exec:CREATE TABLE "gsbench".customers`) &&
+			customerAt < 0 {
+			customerAt = index
+		}
+	}
+	if markerAt < 0 || customerAt < 0 || markerAt >= customerAt {
+		t.Fatalf("ownership marker was not written before other DDL: events=%v",
+			exec.recordingDatasetExecutor.events)
+	}
+
+	if err := manager.Init(context.Background(), plan); err != nil {
+		t.Fatalf("second Init() failed to resume: %v", err)
+	}
+	if exec.schemaChecks != 2 {
+		t.Fatalf("schema checks=%d want=2", exec.schemaChecks)
+	}
+}
+
+func TestDatasetInitMigratesTrustedLegacySchema(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{
+			`CREATE TABLE "gsbench".meta_dataset (
+				key varchar(128) PRIMARY KEY,
+				value text NOT NULL,
+				updated_at timestamp NOT NULL DEFAULT current_timestamp
+			)`,
+			`CREATE TABLE "gsbench".meta_plan_cache (
+				signature varchar(128) NOT NULL,
+				scenario_code integer NOT NULL,
+				sql_text text NOT NULL,
+				plan_text text NOT NULL,
+				updated_at timestamp NOT NULL DEFAULT current_timestamp,
+				PRIMARY KEY(signature,scenario_code)
+			)`,
+		},
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed:    map[string]int64{},
+			schemaExists: true,
+		},
+		existing: map[string]bool{
+			"table:meta_dataset":    true,
+			"table:meta_plan_cache": true,
+		},
+		version: "3",
+	}
+
+	if err := NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(exec.migrated, "meta_plan_cache") {
+		t.Fatalf("legacy migrations=%v", exec.migrated)
+	}
+}
+
 func TestDatasetInitQuotesSchemaAtEveryInterpolationBoundary(t *testing.T) {
 	cfg := datasetConfig("quick", 1)
 	cfg.Data.Schema = "Bench"
@@ -435,7 +824,9 @@ func TestDatasetInitQuotesSchemaAtEveryInterpolationBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec := &recordingDatasetExecutor{completed: completedDatasetBatches(plan)}
+	completed := completedDatasetBatches(plan)
+	completed["customers"]--
+	exec := &recordingDatasetExecutor{completed: completed}
 	if err := NewDatasetManager(exec).Init(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
@@ -448,6 +839,138 @@ func TestDatasetInitQuotesSchemaAtEveryInterpolationBoundary(t *testing.T) {
 	for _, required := range []string{`CREATE SCHEMA "Bench"`, `ALTER TABLE "Bench".plan_data`, `ANALYZE "Bench".customers`} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("missing quoted boundary %q:\n%s", required, joined)
+		}
+	}
+}
+
+func TestDatasetInitCreatesSecondaryIndexesAfterDataBatches(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		DDL: []string{
+			`CREATE TABLE "gsbench".items (
+				id bigint PRIMARY KEY,
+				value bigint
+			)`,
+			`CREATE INDEX items_value_idx ON "gsbench".items (value)`,
+		},
+		Batches: []TableBatch{{
+			Table:     "items",
+			Rows:      1,
+			BatchSize: 1,
+			InsertSQL: `INSERT INTO "gsbench".items VALUES($1,$2)`,
+		}},
+	}
+	exec := &atomicDatasetExecutor{recordingDatasetExecutor: recordingDatasetExecutor{
+		completed: map[string]int64{},
+	}}
+	if err := NewDatasetManager(exec).Init(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	batchAt := -1
+	indexAt := -1
+	for i, event := range exec.events {
+		if event == "batch:items" {
+			batchAt = i
+		}
+		if strings.HasPrefix(event, "exec:CREATE INDEX items_value_idx ") {
+			indexAt = i
+		}
+	}
+	if batchAt < 0 || indexAt < 0 || indexAt <= batchAt {
+		t.Fatalf("events=%v", exec.events)
+	}
+}
+
+func TestDatasetInitSkipsAnalyzeWhenNoTableChanged(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		Batches: []TableBatch{{
+			Table: "items", Rows: 1, BatchSize: 1,
+		}},
+	}
+	exec := &recordingDatasetExecutor{
+		completed:    map[string]int64{"items": 1},
+		schemaExists: true,
+	}
+	if err := NewDatasetManager(exec).Init(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range exec.statements {
+		if strings.HasPrefix(statement, `ANALYZE "gsbench".`) {
+			t.Fatalf("unchanged table was analyzed: %s", statement)
+		}
+	}
+}
+
+func TestDatasetInitAnalyzesOnlyChangedTablesWithProgress(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		Batches: []TableBatch{
+			{
+				Table: "changed", Rows: 1, BatchSize: 1,
+				InsertSQL: `INSERT INTO "gsbench".changed SELECT $1`,
+			},
+			{Table: "unchanged", Rows: 1, BatchSize: 1},
+		},
+	}
+	exec := &recordingDatasetExecutor{
+		completed:    map[string]int64{"unchanged": 1},
+		schemaExists: true,
+	}
+	var progress []string
+	manager := NewDatasetManager(exec, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	})
+	if err := manager.Init(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(exec.statements, "\n")
+	if strings.Count(joined, `ANALYZE "gsbench".changed`) != 1 {
+		t.Fatalf("changed table analyze count wrong:\n%s", joined)
+	}
+	if strings.Contains(joined, `ANALYZE "gsbench".unchanged`) {
+		t.Fatalf("unchanged table was analyzed:\n%s", joined)
+	}
+	progressText := strings.Join(progress, "\n")
+	for _, want := range []string{
+		"dataset phase=analyze table=changed action=start",
+		"dataset phase=analyze table=changed action=finish elapsed=",
+	} {
+		if !strings.Contains(progressText, want) {
+			t.Fatalf("progress missing %q:\n%s", want, progressText)
+		}
+	}
+}
+
+func TestDatasetMigrationReportsRangePercentAndElapsed(t *testing.T) {
+	plan := DatasetPlan{
+		Schema: "gsbench",
+		Migrations: []TableMigration{{
+			Name:        "items_v2",
+			SourceTable: "items",
+			BatchSize:   50,
+			UpdateSQL:   `UPDATE "gsbench".items SET value=id WHERE id BETWEEN $1 AND $2`,
+		}},
+		Batches: []TableBatch{{Table: "items", Rows: 100, BatchSize: 50}},
+	}
+	exec := &recordingDatasetExecutor{
+		completed: map[string]int64{"items": 100, "items_v2": 0},
+	}
+	var progress []string
+	manager := NewDatasetManager(exec, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	})
+	if err := manager.Init(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(progress, "\n")
+	for _, want := range []string{
+		"dataset phase=migration name=items_v2 table=items rows=1-50 percent=50 action=start",
+		"dataset phase=migration name=items_v2 table=items rows=1-50 percent=50 action=finish elapsed=",
+		"dataset phase=migration name=items_v2 table=items rows=51-100 percent=100 action=finish elapsed=",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("migration progress missing %q:\n%s", want, text)
 		}
 	}
 }
@@ -481,7 +1004,9 @@ func TestDatasetInitCatalogChecksAndValidatesExistingObjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, statement := range exec.statements {
-		if strings.HasPrefix(statement, "CREATE TABLE") || strings.HasPrefix(statement, "CREATE INDEX") {
+		if strings.HasPrefix(statement, "CREATE TABLE") ||
+			strings.HasPrefix(statement, "CREATE INDEX") ||
+			strings.HasPrefix(statement, "CREATE UNIQUE INDEX") {
 			t.Fatalf("existing object recreated: %s", statement)
 		}
 	}
@@ -493,6 +1018,53 @@ func TestDatasetInitCatalogChecksAndValidatesExistingObjects(t *testing.T) {
 	}
 	if exec.recorded != datasetVersion {
 		t.Fatalf("recorded version=%q want=%q", exec.recorded, datasetVersion)
+	}
+}
+
+func TestDatasetInitReportsExistingTableMismatchAndContinues(t *testing.T) {
+	plan, err := PlanDataset(
+		datasetConfig("quick", 1),
+		Capacity{TotalBytes: 20 << 30, FreeBytes: 20 << 30},
+		testDatasetEnvironment(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := map[string]bool{}
+	for _, statement := range plan.DDL {
+		object, parseErr := parseDatasetObject(statement)
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		if object.Kind == DatasetObjectTable {
+			existing[string(object.Kind)+":"+object.Name] = true
+		}
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed: completedDatasetBatches(plan), schemaExists: true,
+		},
+		existing: existing,
+		validationErrs: map[string]error{
+			"table:accounts": errors.New("columns differ: dist_key is missing"),
+		},
+		version: datasetVersion,
+	}
+	var progress []string
+	err = NewDatasetManager(exec, func(format string, args ...any) {
+		progress = append(progress, fmt.Sprintf(format, args...))
+	}).Init(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := false
+	for _, statement := range exec.statements {
+		if strings.HasPrefix(statement, "CREATE INDEX accounts_customer_idx ") {
+			created = true
+		}
+	}
+	if !created || !strings.Contains(strings.Join(progress, "\n"), "table_contract") {
+		t.Fatalf("created=%t progress=%v", created, progress)
 	}
 }
 
@@ -511,6 +1083,7 @@ func TestDatasetInitCompletesLegacyMigrationsBeforeCatalogValidation(t *testing.
 			schemaExists: true,
 		},
 		existing: map[string]bool{},
+		version:  "3",
 	}
 	for _, statement := range plan.DDL {
 		object, parseErr := parseDatasetObject(statement)
@@ -578,6 +1151,46 @@ func TestDatasetInitRejectsUnsupportedVersionBeforeTableMutation(t *testing.T) {
 		if strings.HasPrefix(event, "migrate:") ||
 			strings.HasPrefix(event, "validate:") {
 			t.Fatalf("unsupported dataset catalog was mutated/validated: %s", event)
+		}
+	}
+}
+
+func TestDatasetInitRejectsUnsupportedVersionWhenModelValidationDisabled(t *testing.T) {
+	plan, err := PlanDataset(
+		datasetConfig("quick", 1),
+		Capacity{TotalBytes: 20 << 30, FreeBytes: 20 << 30},
+		testDatasetEnvironment(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := &catalogDatasetExecutor{
+		recordingDatasetExecutor: recordingDatasetExecutor{
+			completed:    completedDatasetBatches(plan),
+			schemaExists: true,
+		},
+		existing: map[string]bool{},
+		version:  "99",
+	}
+	for _, statement := range append(
+		append([]string{}, plan.DDL...), plan.PostMigrationDDL...,
+	) {
+		object, parseErr := parseDatasetObject(statement)
+		if parseErr != nil {
+			t.Fatal(parseErr)
+		}
+		exec.existing[string(object.Kind)+":"+object.Name] = true
+	}
+	err = NewDatasetManagerWithValidation(exec, false).Init(
+		context.Background(),
+		plan,
+	)
+	if err == nil || !strings.Contains(err.Error(), `unsupported dataset version "99"`) {
+		t.Fatalf("err=%v", err)
+	}
+	for _, event := range exec.events {
+		if strings.HasPrefix(event, "migrate:") || strings.HasPrefix(event, "validate:") {
+			t.Fatalf("unsupported dataset was mutated: %s", event)
 		}
 	}
 }

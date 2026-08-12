@@ -14,14 +14,20 @@ import (
 )
 
 var (
-	identifierRE      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	passwordRE        = regexp.MustCompile(`(?i)password='(?:\\.|[^'])*'`)
-	resourceWorkMemRE = regexp.MustCompile(`^[1-9][0-9]*(?:kB|MB|GB)$`)
+	identifierRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	passwordRE   = regexp.MustCompile(`(?i)password='(?:\\.|[^'])*'`)
 )
 
 type Overrides struct {
 	ScenarioCodes []ScenarioCode
 	Duration      time.Duration
+	Workers       int
+	TPWorkers     int
+	APWorkers     int
+	WorkMemKB     int64
+	PoolPercent   int
+	Sessions      int
+	ChainDepth    int
 	Profile       string
 	DryRun        *bool
 	DatasetBytes  int64
@@ -41,26 +47,68 @@ type DatabaseConfig struct {
 }
 
 type RunConfig struct {
-	ScenarioCodes []ScenarioCode
-	Duration      time.Duration
-	RampInterval  time.Duration
-	Profile       string
-	DryRun        bool
+	ScenarioCodes     []ScenarioCode
+	Duration          time.Duration
+	RampInterval      time.Duration
+	Profile           string
+	DryRun            bool
+	ValidationEnabled bool
+}
+
+type FixedWorkerConfig struct {
+	TPWorkers      int
+	APWorkers      int
+	MixedTPWorkers int
+	MixedAPWorkers int
+}
+
+type MemoryWorkloadConfig struct {
+	SortWorkers   int
+	SortWorkMemKB int64
+	HashWorkers   int
+	HashWorkMemKB int64
+}
+
+type PoolTargetConfig struct {
+	ConnectionPercent int
+	ThreadPercent     int
+}
+
+type LockWorkloadConfig struct {
+	RowChainSessions       int
+	RowChainDepth          int
+	TableExclusiveSessions int
+	DDLWaitSessions        int
+}
+
+func (c LockWorkloadConfig) For(
+	code ScenarioCode,
+) (sessions, depth int, ok bool) {
+	switch code {
+	case 501:
+		return c.RowChainSessions, c.RowChainDepth, true
+	case 502:
+		return c.TableExclusiveSessions, 1, true
+	case 503:
+		return c.DDLWaitSessions, 1, true
+	default:
+		return 0, 0, false
+	}
 }
 
 type DataConfig struct {
-	Schema               string
-	MaxSizeGB            int
-	TargetBytes          int64
-	MinFreeDiskPercent   int
-	ReuseExisting        bool
-	RequestedSize        string
-	CapacityProvider     string
-	PhysicalSizeProvider string
+	Schema                string
+	MaxSizeGB             int
+	TargetBytes           int64
+	MinFreeDiskPercent    int
+	ReuseExisting         bool
+	RequestedSize         string
+	CapacityProvider      string
+	DataDirectoryHostRoot string
+	PhysicalSizeProvider  string
 }
 
 type SafetyConfig struct {
-	CPUTargetPercent             int
 	MaxConnections               int
 	MaxWorkers                   int
 	QueryTimeout                 time.Duration
@@ -80,24 +128,31 @@ type FaultProviderConfig struct {
 	LedgerPath string
 }
 
-type ResourceWorkloadPolicy struct {
-	Workers int
-	Rows    int
-	WorkMem string
-}
-
 type BenchConfig struct {
-	Path              string
-	Database          DatabaseConfig
-	Run               RunConfig
-	Data              DataConfig
-	Safety            SafetyConfig
-	FaultProvider     FaultProviderConfig
-	ResourceWorkloads map[ScenarioCode]ResourceWorkloadPolicy
-	Raw               *baseconfig.Config
+	Path            string
+	ConfigDir       string
+	Database        DatabaseConfig
+	Run             RunConfig
+	FixedWorkers    FixedWorkerConfig
+	MemoryWorkloads MemoryWorkloadConfig
+	LockWorkloads   LockWorkloadConfig
+	PoolTargets     PoolTargetConfig
+	Data            DataConfig
+	Safety          SafetyConfig
+	FaultProvider   FaultProviderConfig
+	Raw             *baseconfig.Config
 }
 
 func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return BenchConfig{}, fmt.Errorf("config path is required")
+	}
+	absolutePath, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return BenchConfig{}, fmt.Errorf("resolve config path %q: %w", path, err)
+	}
+	path = filepath.Clean(absolutePath)
 	if _, err := os.Stat(path); err != nil {
 		return BenchConfig{}, fmt.Errorf("open config %q: %w", path, err)
 	}
@@ -146,8 +201,28 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 	if err != nil {
 		return BenchConfig{}, err
 	}
+	parseWorkMem := func(key string) (int64, error) {
+		value := "256MB"
+		if configured := raw.Get(key); configured != nil {
+			value = fmt.Sprint(configured)
+		}
+		workMemKB, err := ParseWorkMemKB(value)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		return workMemKB, nil
+	}
+	sortWorkMemKB, err := parseWorkMem("scenario.memory_workmem_sort.work_mem")
+	if err != nil {
+		return BenchConfig{}, err
+	}
+	hashWorkMemKB, err := parseWorkMem("scenario.memory_workmem_hash.work_mem")
+	if err != nil {
+		return BenchConfig{}, err
+	}
 	cfg := BenchConfig{
-		Path: path,
+		Path:      path,
+		ConfigDir: filepath.Dir(path),
 		Database: DatabaseConfig{
 			Host:            raw.GetString("database.host", "127.0.0.1"),
 			Port:            raw.GetInt("database.port", 5432),
@@ -160,11 +235,50 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 			ConnectTimeout:  connectTimeout,
 		},
 		Run: RunConfig{
-			ScenarioCodes: scenarioCodes(configuredDefinitions),
-			Duration:      duration,
-			RampInterval:  ramp,
-			Profile:       strings.ToLower(raw.GetString("run.profile", "quick")),
-			DryRun:        raw.GetBool("run.dry_run", false),
+			ScenarioCodes:     scenarioCodes(configuredDefinitions),
+			Duration:          duration,
+			RampInterval:      ramp,
+			Profile:           strings.ToLower(raw.GetString("run.profile", "quick")),
+			DryRun:            raw.GetBool("run.dry_run", false),
+			ValidationEnabled: raw.GetBool("run.validation_enabled", false),
+		},
+		FixedWorkers: FixedWorkerConfig{
+			TPWorkers:      raw.GetInt("scenario.tp_cpu.workers", 1),
+			APWorkers:      raw.GetInt("scenario.ap_cpu.workers", 1),
+			MixedTPWorkers: raw.GetInt("scenario.mixed_cpu.tp_workers", 1),
+			MixedAPWorkers: raw.GetInt("scenario.mixed_cpu.ap_workers", 1),
+		},
+		MemoryWorkloads: MemoryWorkloadConfig{
+			SortWorkers: raw.GetInt(
+				"scenario.memory_workmem_sort.workers", 1,
+			),
+			SortWorkMemKB: sortWorkMemKB,
+			HashWorkers: raw.GetInt(
+				"scenario.memory_workmem_hash.workers", 1,
+			),
+			HashWorkMemKB: hashWorkMemKB,
+		},
+		LockWorkloads: LockWorkloadConfig{
+			RowChainSessions: raw.GetInt(
+				"scenario.lock_row_chain.sessions", 2,
+			),
+			RowChainDepth: raw.GetInt(
+				"scenario.lock_row_chain.chain_depth", 1,
+			),
+			TableExclusiveSessions: raw.GetInt(
+				"scenario.lock_table_exclusive.sessions", 2,
+			),
+			DDLWaitSessions: raw.GetInt(
+				"scenario.lock_ddl_wait.sessions", 2,
+			),
+		},
+		PoolTargets: PoolTargetConfig{
+			ConnectionPercent: raw.GetInt(
+				"scenario.connection_pool.target_percent", 95,
+			),
+			ThreadPercent: raw.GetInt(
+				"scenario.thread_pool.target_percent", 95,
+			),
 		},
 		Data: DataConfig{
 			Schema:             raw.GetString("data.schema", "gsbench"),
@@ -174,12 +288,14 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 			CapacityProvider: strings.ToLower(
 				raw.GetString("data.capacity_provider", "auto"),
 			),
+			DataDirectoryHostRoot: strings.TrimSpace(
+				raw.GetString("data.data_directory_host_root", ""),
+			),
 			PhysicalSizeProvider: strings.ToLower(
 				raw.GetString("data.physical_size_provider", "auto"),
 			),
 		},
 		Safety: SafetyConfig{
-			CPUTargetPercent:             raw.GetInt("safety.cpu_target_percent", 95),
 			MaxConnections:               raw.GetInt("safety.max_connections", 500),
 			MaxWorkers:                   raw.GetInt("safety.max_workers", 256),
 			QueryTimeout:                 queryTimeout,
@@ -194,25 +310,22 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 			RestartCommand:               raw.GetString("safety.restart_command", ""),
 		},
 		FaultProvider: faultProvider,
-		ResourceWorkloads: map[ScenarioCode]ResourceWorkloadPolicy{
-			201: {
-				Workers: raw.GetInt("scenario.memory_workmem_sort.workers", 8),
-				Rows:    raw.GetInt("scenario.memory_workmem_sort.rows", 100_000),
-				WorkMem: raw.GetString("scenario.memory_workmem_sort.work_mem", "128MB"),
-			},
-			202: {
-				Workers: raw.GetInt("scenario.memory_workmem_hash.workers", 8),
-				Rows:    raw.GetInt("scenario.memory_workmem_hash.rows", 100_000),
-				WorkMem: raw.GetString("scenario.memory_workmem_hash.work_mem", "128MB"),
-			},
-		},
-		Raw: raw,
+		Raw:           raw,
 	}
 	if len(overrides.ScenarioCodes) > 0 {
 		cfg.Run.ScenarioCodes = append(
 			[]ScenarioCode(nil),
 			overrides.ScenarioCodes...,
 		)
+	}
+	if err := applyPoolTargetOverride(&cfg, overrides); err != nil {
+		return BenchConfig{}, err
+	}
+	if err := applyFixedWorkerOverrides(&cfg, overrides); err != nil {
+		return BenchConfig{}, err
+	}
+	if err := applyLockOverrides(&cfg, overrides); err != nil {
+		return BenchConfig{}, err
 	}
 	if overrides.Duration > 0 {
 		cfg.Run.Duration = overrides.Duration
@@ -238,6 +351,33 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 		return BenchConfig{}, err
 	}
 	return cfg, nil
+}
+
+func applyPoolTargetOverride(
+	cfg *BenchConfig,
+	overrides Overrides,
+) error {
+	if overrides.PoolPercent == 0 {
+		return nil
+	}
+	if cfg == nil {
+		return fmt.Errorf("benchmark configuration is required")
+	}
+	if err := validatePoolPercentOverride(
+		cfg.Run.ScenarioCodes,
+		overrides.PoolPercent,
+	); err != nil {
+		return err
+	}
+	for _, code := range cfg.Run.ScenarioCodes {
+		switch code {
+		case 401:
+			cfg.PoolTargets.ConnectionPercent = overrides.PoolPercent
+		case 402:
+			cfg.PoolTargets.ThreadPercent = overrides.PoolPercent
+		}
+	}
+	return nil
 }
 
 func loadDatabasePassword(raw *baseconfig.Config, configPath, passwordEnv string) (string, error) {
@@ -268,6 +408,179 @@ func configuredScenarios(raw *baseconfig.Config) []string {
 	return names
 }
 
+func validateFixedWorkerOverrideCompatibility(
+	codes []ScenarioCode,
+	workers, tpWorkers, apWorkers int,
+	workMemKB int64,
+) error {
+	if workers == 0 && tpWorkers == 0 && apWorkers == 0 && workMemKB == 0 {
+		return nil
+	}
+	if workers < 0 || tpWorkers < 0 || apWorkers < 0 {
+		return fmt.Errorf("worker counts must be positive")
+	}
+	if workMemKB < 0 {
+		return fmt.Errorf("work_mem must be positive")
+	}
+	if (tpWorkers == 0) != (apWorkers == 0) {
+		return fmt.Errorf("--tp-workers and --ap-workers must be provided together")
+	}
+	if workers > 0 && (tpWorkers > 0 || apWorkers > 0) {
+		return fmt.Errorf("--workers cannot be combined with --tp-workers or --ap-workers")
+	}
+	if workMemKB > 0 && (tpWorkers > 0 || apWorkers > 0) {
+		return fmt.Errorf("--work-mem cannot be combined with --tp-workers or --ap-workers")
+	}
+	if tpWorkers > 0 || apWorkers > 0 {
+		if len(codes) != 1 || codes[0] != 103 {
+			return fmt.Errorf("--tp-workers and --ap-workers require only scenario 103")
+		}
+		return nil
+	}
+	if len(codes) < 1 || len(codes) > 2 {
+		return fmt.Errorf(
+			"--workers/--work-mem require only scenario family 101/102 or 201/202",
+		)
+	}
+	seen := make(map[ScenarioCode]struct{}, len(codes))
+	cpuFamily := true
+	memoryFamily := true
+	for _, code := range codes {
+		if _, duplicate := seen[code]; duplicate {
+			return fmt.Errorf("worker overrides require unique scenarios")
+		}
+		seen[code] = struct{}{}
+		if code != 101 && code != 102 {
+			cpuFamily = false
+		}
+		if code != 201 && code != 202 {
+			memoryFamily = false
+		}
+	}
+	if workMemKB > 0 && !memoryFamily {
+		return fmt.Errorf("--work-mem requires exactly one scenario: 201 or 202")
+	}
+	if workers > 0 && !cpuFamily && !memoryFamily {
+		return fmt.Errorf(
+			"--workers requires only scenario family 101/102 or 201/202",
+		)
+	}
+	if memoryFamily && len(codes) != 1 {
+		return fmt.Errorf(
+			"memory worker/work_mem overrides require exactly one scenario: 201 or 202",
+		)
+	}
+	return nil
+}
+
+func validateLockOverrideCompatibility(
+	codes []ScenarioCode,
+	sessions, chainDepth int,
+) error {
+	if sessions == 0 && chainDepth == 0 {
+		return nil
+	}
+	if sessions < 0 || chainDepth < 0 {
+		return fmt.Errorf("lock session counts and chain depth must be positive")
+	}
+	has501 := false
+	for _, code := range codes {
+		if code < 501 || code > 503 {
+			return fmt.Errorf(
+				"--sessions/--chain-depth require only scenarios 501-503",
+			)
+		}
+		if code == 501 {
+			has501 = true
+		}
+	}
+	if sessions > 0 && sessions < 2 {
+		return fmt.Errorf("--sessions must be at least 2")
+	}
+	if chainDepth > 0 && !has501 {
+		return fmt.Errorf("--chain-depth requires scenario 501")
+	}
+	if sessions > 0 && chainDepth > 0 && sessions < chainDepth+1 {
+		return fmt.Errorf(
+			"scenario 501 requires sessions >= chain_depth + 1",
+		)
+	}
+	return nil
+}
+
+func applyFixedWorkerOverrides(cfg *BenchConfig, overrides Overrides) error {
+	if cfg == nil {
+		return fmt.Errorf("benchmark config is required")
+	}
+	if err := validateFixedWorkerOverrideCompatibility(
+		cfg.Run.ScenarioCodes,
+		overrides.Workers,
+		overrides.TPWorkers,
+		overrides.APWorkers,
+		overrides.WorkMemKB,
+	); err != nil {
+		return err
+	}
+	if overrides.Workers > 0 {
+		for _, code := range cfg.Run.ScenarioCodes {
+			switch code {
+			case 101:
+				cfg.FixedWorkers.TPWorkers = overrides.Workers
+			case 102:
+				cfg.FixedWorkers.APWorkers = overrides.Workers
+			case 201:
+				cfg.MemoryWorkloads.SortWorkers = overrides.Workers
+			case 202:
+				cfg.MemoryWorkloads.HashWorkers = overrides.Workers
+			}
+		}
+	}
+	if overrides.TPWorkers > 0 {
+		cfg.FixedWorkers.MixedTPWorkers = overrides.TPWorkers
+		cfg.FixedWorkers.MixedAPWorkers = overrides.APWorkers
+	}
+	if overrides.WorkMemKB > 0 {
+		for _, code := range cfg.Run.ScenarioCodes {
+			switch code {
+			case 201:
+				cfg.MemoryWorkloads.SortWorkMemKB = overrides.WorkMemKB
+			case 202:
+				cfg.MemoryWorkloads.HashWorkMemKB = overrides.WorkMemKB
+			}
+		}
+	}
+	return nil
+}
+
+func applyLockOverrides(cfg *BenchConfig, overrides Overrides) error {
+	if cfg == nil {
+		return fmt.Errorf("benchmark config is required")
+	}
+	if err := validateLockOverrideCompatibility(
+		cfg.Run.ScenarioCodes,
+		overrides.Sessions,
+		overrides.ChainDepth,
+	); err != nil {
+		return err
+	}
+	if overrides.Sessions > 0 {
+		for _, code := range cfg.Run.ScenarioCodes {
+			switch code {
+			case 501:
+				cfg.LockWorkloads.RowChainSessions = overrides.Sessions
+			case 502:
+				cfg.LockWorkloads.TableExclusiveSessions = overrides.Sessions
+			case 503:
+				cfg.LockWorkloads.DDLWaitSessions = overrides.Sessions
+			}
+		}
+	}
+	if overrides.ChainDepth > 0 {
+		cfg.LockWorkloads.RowChainDepth = overrides.ChainDepth
+	}
+	return nil
+}
+
 func (c BenchConfig) Validate() error {
 	if !identifierRE.MatchString(c.Data.Schema) {
 		return fmt.Errorf("data.schema %q is not a safe SQL identifier", c.Data.Schema)
@@ -284,6 +597,10 @@ func (c BenchConfig) Validate() error {
 	if c.Run.Profile != "quick" && c.Run.Profile != "stress" {
 		return fmt.Errorf("run.profile must be quick or stress")
 	}
+	if c.PoolTargets.ConnectionPercent < 1 ||
+		c.PoolTargets.ThreadPercent < 1 {
+		return fmt.Errorf("pool target percentages must be positive")
+	}
 	if len(c.Run.ScenarioCodes) == 0 {
 		return fmt.Errorf("at least one scenario is required")
 	}
@@ -299,38 +616,36 @@ func (c BenchConfig) Validate() error {
 		}
 		seen[code] = struct{}{}
 	}
-	if c.Safety.CPUTargetPercent < 1 || c.Safety.CPUTargetPercent > 100 {
-		return fmt.Errorf("cpu_target_percent must be between 1 and 100")
+	if c.Data.MaxSizeGB <= 0 {
+		return fmt.Errorf("data size must be positive")
 	}
-	if c.Safety.MaxWorkers <= 0 || c.Safety.MaxConnections <= 0 || c.Data.MaxSizeGB <= 0 {
-		return fmt.Errorf("worker, connection, and data size limits must be positive")
+	if c.FixedWorkers.TPWorkers <= 0 ||
+		c.FixedWorkers.APWorkers <= 0 ||
+		c.FixedWorkers.MixedTPWorkers <= 0 ||
+		c.FixedWorkers.MixedAPWorkers <= 0 {
+		return fmt.Errorf("fixed workers must be positive")
 	}
-	for _, code := range []ScenarioCode{201, 202} {
-		policy, ok := c.ResourceWorkloads[code]
-		if !ok {
-			return fmt.Errorf("resource workload %03d policy is required", code)
-		}
-		if policy.Workers < 1 || policy.Workers > c.Safety.MaxWorkers {
-			return fmt.Errorf(
-				"resource workload %03d workers must be between 1 and safety.max_workers",
-				code,
-			)
-		}
-		if policy.Rows < 1 {
-			return fmt.Errorf("resource workload %03d rows must be positive", code)
-		}
-		if !resourceWorkMemRE.MatchString(policy.WorkMem) {
-			return fmt.Errorf(
-				"resource workload %03d work_mem must be a positive kB, MB, or GB value",
-				code,
-			)
-		}
+	if c.MemoryWorkloads.SortWorkers <= 0 ||
+		c.MemoryWorkloads.HashWorkers <= 0 {
+		return fmt.Errorf("memory workload workers must be positive")
 	}
-	if c.Data.MaxSizeGB > 2048 || c.Data.TargetBytes > maxDatasetBytes {
-		return fmt.Errorf("data size limit must not exceed 2TB")
+	if c.MemoryWorkloads.SortWorkMemKB <= 0 ||
+		c.MemoryWorkloads.HashWorkMemKB <= 0 {
+		return fmt.Errorf("memory workload work_mem must be positive")
 	}
-	if c.Data.MinFreeDiskPercent < 10 || c.Data.MinFreeDiskPercent > 90 {
-		return fmt.Errorf("min_free_disk_percent must be between 10 and 90")
+	if c.LockWorkloads.RowChainSessions < 2 ||
+		c.LockWorkloads.TableExclusiveSessions < 2 ||
+		c.LockWorkloads.DDLWaitSessions < 2 {
+		return fmt.Errorf("lock workload sessions must be at least 2")
+	}
+	if c.LockWorkloads.RowChainDepth < 1 {
+		return fmt.Errorf("lock row chain depth must be positive")
+	}
+	if c.LockWorkloads.RowChainSessions <
+		c.LockWorkloads.RowChainDepth+1 {
+		return fmt.Errorf(
+			"scenario 501 requires sessions >= chain_depth + 1",
+		)
 	}
 	if !stringInSet(
 		defaultDatasetProvider(c.Data.CapacityProvider),
@@ -338,6 +653,12 @@ func (c BenchConfig) Validate() error {
 	) {
 		return fmt.Errorf(
 			"data.capacity_provider must be auto, local_data_directory, or tablespace_quota",
+		)
+	}
+	if c.Data.DataDirectoryHostRoot != "" &&
+		!filepath.IsAbs(c.Data.DataDirectoryHostRoot) {
+		return fmt.Errorf(
+			"data.data_directory_host_root must be an absolute path",
 		)
 	}
 	if !stringInSet(
@@ -403,25 +724,20 @@ func resolveFaultProviderConfig(
 }
 
 func defaultRecoveryLedgerPath(configPath string) (string, error) {
-	identity, err := filepath.Abs(configPath)
+	configPath, err := filepath.Abs(filepath.Clean(configPath))
 	if err != nil {
 		return "", fmt.Errorf(
 			"fault_provider.ledger_path default cannot resolve config identity",
 		)
 	}
+	identity := configPath
 	if evaluated, evalErr := filepath.EvalSymlinks(identity); evalErr == nil {
 		identity = evaluated
 	}
 	identity = filepath.Clean(identity)
 	digest := sha256.Sum256([]byte(identity))
-	workingDirectory, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf(
-			"fault_provider.ledger_path default cannot resolve logs directory",
-		)
-	}
 	return filepath.Join(
-		workingDirectory,
+		filepath.Dir(configPath),
 		"logs",
 		fmt.Sprintf("gsbench_%x_recovery.json", digest[:8]),
 	), nil

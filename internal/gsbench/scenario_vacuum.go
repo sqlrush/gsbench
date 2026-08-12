@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -30,21 +29,17 @@ func VacuumCommand(schema, mode string, allowFull bool) (string, error) {
 
 func EvaluateVacuumRegression(baseline, foreground time.Duration, minimum float64, started bool) Result {
 	result := Result{Scenario: "vacuum_pressure", Outcome: OutcomeFailed}
-	if !started || baseline <= 0 || foreground <= 0 {
-		result.Message = "vacuum did not start or foreground probes are unavailable"
+	if !started || baseline <= 0 {
+		result.Message = "vacuum did not start or baseline is unavailable"
 		return result
 	}
 	factor := float64(foreground) / float64(baseline)
 	result.Evidence = []Evidence{{Metric: "foreground_slowdown", Target: minimum, Actual: factor, Available: true}}
-	result.Outcome = OutcomeSuccess
 	if factor >= minimum {
+		result.Outcome = OutcomeSuccess
 		result.Message = fmt.Sprintf("foreground median regressed %.2fx during vacuum", factor)
 	} else {
-		result.Message = fmt.Sprintf(
-			"vacuum pressure completed; foreground slowdown %.2fx was below the optional %.2fx target",
-			factor,
-			minimum,
-		)
+		result.Message = fmt.Sprintf("foreground regression %.2fx is below %.2fx", factor, minimum)
 	}
 	return result
 }
@@ -58,10 +53,6 @@ type VacuumScenario struct {
 	done       chan error
 	started    bool
 	minimum    float64
-
-	resultMu   sync.Mutex
-	resultRead bool
-	resultErr  error
 }
 
 func NewVacuumScenario() *VacuumScenario { return &VacuumScenario{} }
@@ -100,22 +91,13 @@ func (s *VacuumScenario) Ramp(ctx context.Context, rt *Runtime) error {
 	s.cancel = cancel
 	s.done = make(chan error, 1)
 	s.started = true
-	done := s.done
-	go func() {
-		_, err := conn.Conn.ExecContext(vacCtx, s.command)
-		done <- err
-	}()
+	go func() { _, err := conn.Conn.ExecContext(vacCtx, s.command); s.done <- err }()
 	return nil
 }
 func (s *VacuumScenario) Hold(ctx context.Context, rt *Runtime) error {
 	deadline := time.NewTimer(rt.Config.Run.Duration)
 	defer deadline.Stop()
 	for {
-		completed, commandErr, _ := s.commandResult(ctx, false)
-		if completed && commandErr != nil &&
-			!isSQLCancellationError(commandErr) {
-			return fmt.Errorf("vacuum command: %w", commandErr)
-		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -124,45 +106,13 @@ func (s *VacuumScenario) Hold(ctx context.Context, rt *Runtime) error {
 		default:
 			elapsed, err := measureVacuumForeground(ctx, rt.Database, rt.Config.Data.Schema)
 			if err != nil {
-				return normalizeVacuumHoldMeasurementError(ctx, err)
+				return err
 			}
 			s.foreground = append(s.foreground, elapsed)
 		}
 	}
 }
-
-func normalizeVacuumHoldMeasurementError(
-	ctx context.Context,
-	measurementError error,
-) error {
-	if ctx != nil && ctx.Err() != nil &&
-		isSQLCancellationError(measurementError) {
-		return ctx.Err()
-	}
-	return measurementError
-}
-
-func (s *VacuumScenario) Verify(
-	ctx context.Context,
-	_ *Runtime,
-) (Result, error) {
-	completed, commandErr, waitErr := s.commandResult(ctx, false)
-	if waitErr != nil {
-		return Result{
-			Scenario: s.Name(),
-			Outcome:  OutcomeFailed,
-			Message:  waitErr.Error(),
-		}, waitErr
-	}
-	if completed && commandErr != nil &&
-		!isSQLCancellationError(commandErr) {
-		err := fmt.Errorf("vacuum command: %w", commandErr)
-		return Result{
-			Scenario: s.Name(),
-			Outcome:  OutcomeFailed,
-			Message:  err.Error(),
-		}, err
-	}
+func (s *VacuumScenario) Verify(context.Context, *Runtime) (Result, error) {
 	if len(s.foreground) == 0 {
 		return EvaluateVacuumRegression(s.baseline, 0, s.minimum, s.started), nil
 	}
@@ -170,77 +120,26 @@ func (s *VacuumScenario) Verify(
 	return EvaluateVacuumRegression(s.baseline, s.foreground[len(s.foreground)/2], s.minimum, s.started), nil
 }
 func (s *VacuumScenario) Stop(ctx context.Context, _ *Runtime) error {
-	cancelled := s.cancel != nil
+	cancelled := false
 	if s.cancel != nil {
 		s.cancel()
+		cancelled = true
 	}
-	completed, commandErr, waitErr := s.commandResult(ctx, true)
-	if waitErr != nil {
-		if s.conn != nil {
-			s.conn.abandon()
-			s.conn = nil
+	if s.done != nil {
+		select {
+		case err := <-s.done:
+			if err != nil && !cancelled && ctx.Err() == nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		return waitErr
-	}
-	var result error
-	if completed && commandErr != nil &&
-		!(cancelled && isSQLCancellationError(commandErr)) {
-		result = fmt.Errorf("vacuum command: %w", commandErr)
 	}
 	if s.conn != nil {
-		conn := s.conn
-		s.conn = nil
-		done := make(chan error, 1)
-		go func() { done <- conn.Close() }()
-		select {
-		case err := <-done:
-			if result == nil {
-				result = err
-			}
-		case <-ctx.Done():
-			conn.abandon()
-			if result == nil {
-				result = ctx.Err()
-			}
-		}
+		return s.conn.Close()
 	}
-	return result
+	return nil
 }
-
-// commandResult is the only consumer of done. It caches the received result so
-// Verify and Stop can both observe a command failure without a second receive
-// blocking forever.
-func (s *VacuumScenario) commandResult(
-	ctx context.Context,
-	wait bool,
-) (completed bool, commandErr error, waitErr error) {
-	s.resultMu.Lock()
-	defer s.resultMu.Unlock()
-	if s.resultRead {
-		return true, s.resultErr, nil
-	}
-	if s.done == nil {
-		return false, nil, nil
-	}
-	if wait {
-		select {
-		case commandErr = <-s.done:
-		case <-ctx.Done():
-			return false, nil, ctx.Err()
-		}
-	} else {
-		select {
-		case commandErr = <-s.done:
-		default:
-			return false, nil, nil
-		}
-	}
-	s.resultRead = true
-	s.resultErr = commandErr
-	s.done = nil
-	return true, commandErr, nil
-}
-
 func (s *VacuumScenario) Restore(context.Context, *Runtime) error { return nil }
 func measureVacuumForeground(ctx context.Context, db *Database, schema string) (time.Duration, error) {
 	started := time.Now()

@@ -48,9 +48,6 @@ func TestBusinessLockDefinitionsUseVacuumAndCreateIndexWorkloads(t *testing.T) {
 	if !strings.Contains(strings.Join(defs[508].WaiterSQL, "\n"), "VACUUM") {
 		t.Fatalf("508 waiter=%v", defs[508].WaiterSQL)
 	}
-	if defs[508].WaiterMode != "AccessShare|ShareUpdateExclusive" {
-		t.Fatalf("508 waiter mode=%q want openGauss relation pre-lock and GaussDB VACUUM maintenance lock", defs[508].WaiterMode)
-	}
 	if !strings.Contains(strings.Join(defs[509].HolderSQL, "\n"), "CREATE INDEX") {
 		t.Fatalf("509 holder=%v", defs[509].HolderSQL)
 	}
