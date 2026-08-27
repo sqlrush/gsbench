@@ -77,12 +77,12 @@ gsbench run 301,304,702
 | 103 | `mixed_cpu` | CPU | 模拟交易与分析负载争抢 CPU，导致两类业务相互干扰 | 按比例同时运行 TP 与 AP worker | 101、102 的公共对象 |
 | 201 | `memory_workmem_sort` | 内存 | 模拟并发大排序占用大量执行内存，导致会话内存快速增长 | 提高 session `work_mem` 并执行大排序 | `sort_data`、`fact_sales` |
 | 202 | `memory_workmem_hash` | 内存 | 模拟 Hash 运算占用大量执行内存，导致内存压力和查询排队 | 大 Hash Join 和 Hash Aggregate | `fact_sales` |
-| 203 | `memory_sharedbuffer_churn` | 内存 | 模拟变化工作集超过共享缓存，导致缓存频繁淘汰和命中率下降 | 扫描大于共享缓存的变化工作集 | `fact_sales` |
-| 204 | `memory_plancache_growth` | 内存 | 模拟大量唯一执行计划进入缓存，导致计划缓存持续膨胀 | 长连接创建大量唯一 PREPARE | `plan_data`、plan cache |
-| 205 | `memory_session_context_growth` | 内存 | 模拟长事务会话上下文持续增长，导致单会话内存长期占用 | 长事务打开大量 cursor/Portal | `fact_sales`、session context |
+| 203 | `memory_sharedbuffer_churn` | 内存 | 模拟工作集超过共享缓存，导致轮换全表扫描产生真实 buffer miss | 三张 benchmark 表轮换 payload 顺序扫描 | `fact_sales`、`sort_data`、`plan_data` |
+| 204 | `memory_plancache_growth` | 内存 | 模拟大量会话本地唯一执行计划导致 plan/session memory 增长 | 每个长连接创建并执行准确数量的唯一 PREPARE | `fact_sales`、plan/session memory |
+| 205 | `memory_session_context_growth` | 内存 | 模拟长事务 Portal 上下文增长并持续驻留 | 每个长事务打开并 FETCH 准确数量的 cursor | `fact_sales`、session memory context |
 | 206 | `memory_global_cache_pressure` | 内存 | 模拟大量数据库对象挤压全局和目录缓存，导致元数据缓存压力 | 分批创建和访问小表、索引及目录 | `global_cache_targets`、catalog cache |
-| 207 | `memory_total_pressure` | 内存 | 模拟多类内存消费者叠加，导致数据库总内存逼近保护阈值 | 组合排序、Hash、计划缓存和 cursor | 201、202、204、205 的对象 |
-| 208 | `memory_retention` | 内存 | 模拟负载停止后会话内存仍不释放，呈现类似内存泄漏的驻留现象 | 停止新 SQL 后保持长连接观察驻留 | plan/session memory context |
+| 207 | `memory_total_pressure` | 内存 | 模拟四类消费者的固定组合压力，并在 85% 动态内存保护线前停止 | 固定组合 Sort、Hash、Plan、Cursor lane | 201、202、204、205 的对象和节点内存 |
+| 208 | `memory_retention` | 内存 | 模拟分配停止后 owned session memory 仍驻留 | 停止新 SQL后保持 Plan/Cursor 长连接，验证 ≥80% 可归因增量 | plan/session memory context |
 | 209 | `memory_oom_guarded` | 内存 | 模拟数据库内存耗尽前后的保护、拒绝执行或受控 OOM 行为 | 受保护地增加执行内存直到数据库拒绝或保护线 | `sort_data`、`fact_sales` |
 | 301 | `io_sequential_read` | I/O 与网络 | 模拟大表持续顺序读取，导致存储吞吐饱和和读延迟升高 | 变化范围的大表顺序扫描 | `fact_sales` |
 | 302 | `io_random_read` | I/O 与网络 | 模拟超出缓存容量的随机读取，导致随机 I/O 延迟升高 | 超过有效缓存集合的随机主键点查 | `accounts` |
@@ -108,8 +108,8 @@ gsbench run 301,304,702
 | 504 | `lock_deadlock` | 锁与并发 | 模拟两个事务循环等待形成死锁并触发数据库检测 | 两事务反向更新形成死锁环 | `lock_targets` |
 | 505 | `lock_ddl_blocks_dml` | 锁与并发 | 模拟未提交 DDL 阻塞后续 DML，导致业务读写等待 | 未提交 DDL 阻塞 DML | `lock_ddl_targets` |
 | 506 | `lock_select_blocks_ddl` | 锁与并发 | 模拟长事务查询持锁阻塞 DDL，导致结构变更无法完成 | 长事务 SELECT 阻塞 DDL | `lock_ddl_targets` |
-| 507 | `lock_vacuum_blocks_ddl` | 锁与并发 | 模拟 VACUUM 与 DDL 争锁，导致结构变更等待 | 运行中 VACUUM 与 DDL 竞争 | `vacuum_targets` |
-| 508 | `lock_ddl_blocks_vacuum` | 锁与并发 | 模拟 DDL 排他锁阻塞 VACUUM，导致维护任务无法推进 | AccessExclusive 阻塞 VACUUM | `vacuum_targets` |
+| 507 | `lock_vacuum_blocks_ddl` | 锁与并发 | 模拟普通 VACUUM 持 SUE 导致 DDL 等待 AX | 小夹具、成本延迟和临时排队 gate | `vacuum_hold_targets` |
+| 508 | `lock_ddl_blocks_vacuum` | 锁与并发 | 模拟 DDL 排他锁阻塞 VACUUM，导致维护任务无法推进 | 真实 ALTER AX 阻塞 Og5 VACUUM 的关系打开 AS | `vacuum_hold_targets` |
 | 509 | `lock_createindex_blocks_dml` | 锁与并发 | 模拟普通建索引阻塞业务 DML，导致写事务积压 | 普通 CREATE INDEX 阻塞 DML | `vacuum_targets` |
 | 510 | `lock_dml_blocks_createindex` | 锁与并发 | 模拟未提交 DML 阻塞建索引，导致索引维护等待 | 未提交 DML 阻塞 CREATE INDEX | `vacuum_targets` |
 | 511 | `lock_distributed_ddl_global` | 锁与并发 | 模拟多 CN 同时执行 DDL 争抢全局锁，导致分布式 DDL 排队 | 多 CN DDL 竞争全局 regular lock | `ddl_global_*` |
@@ -136,7 +136,7 @@ gsbench run 301,304,702
 | 539 | `lockmode_exclusive_accessexclusive` | 锁与并发 | 模拟 Exclusive 持锁会话阻塞 AccessExclusive 请求 | X holder 阻塞 AX waiter | `lock_mode_targets` |
 | 540 | `lockmode_accessexclusive_self` | 锁与并发 | 模拟两个 AccessExclusive 请求互相排斥，后发请求等待 | AX holder 阻塞 AX waiter | `lock_mode_targets` |
 | 601 | `planchange_stats_target` | 执行计划 | 模拟统计采样不足引发基数估算偏差和执行计划跳变 | 降低列统计采样目标后 ANALYZE | `plan_data.stats_target_key` |
-| 602 | `planchange_index_unusable` | 执行计划 | 模拟索引不可用后访问路径退化并发生执行计划跳变 | 将基准索引置为 UNUSABLE | `plan_index_unusable_idx` |
+| 602 | `planchange_stats_lookup` | 执行计划 | 模拟唯一点查列的已存统计基数失真后访问路径退化 | 写入错误 n_distinct 统计后清除列选项 | `plan_data.lookup_key` |
 | 603 | `planchange_stats_ndistinct` | 执行计划 | 模拟列唯一值估算失真引发连接或扫描计划跳变 | 修改 `n_distinct` 和统计目标 | `plan_data.stats_ndistinct_key` |
 | 604 | `planchange_stats_extended` | 执行计划 | 模拟相关列扩展统计缺失引发选择率误判和计划跳变 | 删除相关列扩展统计 | `plan_data.stats_corr_a/b` |
 | 605 | `planchange_index_drop` | 执行计划 | 模拟基准索引被删除后查询改走低效访问路径 | 删除基准索引使访问路径跳变 | `plan_index_drop_idx` |
@@ -324,7 +324,7 @@ batch_count_i =
 | `sort_data` | 8% | 640 B | 100,000 | 201、209 |
 | `plan_data` | 12% | 640 B | 1,000,000 | 204、601～606 |
 | `hardparse_targets` | 3% | 320 B | 100,000 | 625 |
-| `vacuum_targets` | 5% | 1,152 B | 100,000 | 305、507～510、801 |
+| `vacuum_targets` | 5% | 1,152 B | 100,000 | 305、801 |
 | `replication_targets` | 2% | 320 B | 100,000 | 701～703 |
 | `replication_conflict_targets` | 1% | 320 B | 100,000 | 704 |
 | `cluster_skew_data` | 2% | 320 B | 100,000 | 721 |
@@ -347,6 +347,7 @@ batch_count_i =
 | `lock_table_targets`、`lock_ddl_targets`、`lock_mode_targets` | 各 1,000 |
 | `ddl_global_1`～`ddl_global_4` | 各 10,000 |
 | `dist_lock_targets` | 100,000 |
+| `vacuum_hold_targets` | 512（宽行；507–510 锁场景专用） |
 | `network_ingress` | 初始 0，由 322 按 run 写入并恢复删除 |
 | `meta_*` | 仅写运行和恢复元数据 |
 
@@ -1253,17 +1254,20 @@ ORDER BY sum(f1.amount) DESC;
 
 ### 9.3 203 `memory_sharedbuffer_churn`
 
-**制造方法：** 选择明显大于当前 shared buffer 容量的 benchmark 数据范围，多个
-worker 使用变化的范围和随机页反复扫描：
+**制造方法：** 先确认 `fact_sales`、`sort_data`、`plan_data` 的总工作集明显大于
+`shared_buffers`。worker 错开起始表，轮换执行读取 payload 的全表顺序扫描：
 
 ```sql
-SELECT sum(amount), count(payload)
-FROM <S>.fact_sales
-WHERE id BETWEEN $1 AND $2;
+SELECT sum(amount), sum(quantity), sum(length(payload))
+FROM <S>.fact_sales;
 ```
 
-控制器不断改变 `$1/$2`，使工作集不能稳定驻留。该场景不修改 `shared_buffers`。
-成功证据为 buffer 命中率下降、物理读增加、buffer 映射或 I/O 等待增加。
+另外两条 SQL 对 `sort_data` 与 `plan_data` 执行同类完整扫描。每个 worker 在 session
+内设置 `query_dop=1`，实际执行形式为 `EXPLAIN (ANALYZE, BUFFERS)`；这既保留真实
+全表扫描，也使顶层 `Buffers: shared hit/read` 完整归属于本条语句，避免 Og5 线程池或
+Stream worker 延迟汇总 `pg_statio_user_tables`。该场景不修改 `shared_buffers`。成功要求
+三条顺序扫描计划、准确 worker 数、零错误、正的完整扫描操作数，以及完成语句中正的
+shared read；工作集不大于 shared buffers 时明确失败并提示扩大 `init --size`，不得误报成功。
 
 **恢复：** 停止扫描。缓存自然回稳；不执行重启、清缓存或系统级 drop cache。
 
@@ -1272,16 +1276,16 @@ WHERE id BETWEEN $1 AND $2;
 **制造方法：** 长连接中创建大量名称和 SQL 文本均唯一的预编译语句：
 
 ```sql
-PREPARE gsbench_pc_<RUN>_<N>(bigint) AS
-SELECT sum(amount)
+PREPARE gsbench_pc_<RUN>_<SESSION>_<SLOT>(bigint,bigint) AS
+SELECT /*gsbench_pc_<RUN>_<SESSION>_<SLOT>*/ sum(amount)
 FROM <S>.fact_sales
 WHERE customer_id = $1
-  AND id >= <N>;
+  AND id >= $2;
 ```
 
-openGauss/集中式读取 session plan cache；启用 GPC 时读取全局计划缓存；分布式
-GaussDB 按节点读取 `GLOBAL_PLANCACHE_STATUS`。成功证据是
-`CachedPlanSource`、计划条目数或 GPC 占用持续增长。
+每个 plan 至少执行一次，数量按会话准确计算。GPC 开启时 workload session 设置
+`disable_gpc_store=on`；若不能隔离则不开始分配。成功要求对象数准确、全部 holder
+session 存活、当前 run 的 session/plan 内存相对 baseline 正增长且零错误。
 
 **恢复：**
 
@@ -1348,27 +1352,32 @@ DROP TABLE <S>.gcache_<RUN>_<N> CASCADE;
 
 ### 9.7 207 `memory_total_pressure`
 
-**制造方法：** 同时组合 201、202、204 和 205 的内部 workload，但共享一个总内存
-反馈控制器。并发只增加到以下最小限制：
+**制造方法：** `sessions` 至少为 4，按 Sort、Hash、Plan、Cursor 的固定顺序均分，
+余数依次补给前面的 lane。Sort/Hash 复用 201/202 的非落盘校准与 cursor hold；
+Plan/Cursor 使用 204/205 的准确逐会话对象分配。该场景不追逐目标百分比。
 
 ```text
-configured target percent
-profileCapGB
-max_process_memory safety margin
-max workers
-first allocation error
+Sort lane ready
+Hash lane ready
+Plan objects exact
+Cursor objects exact
+dynamic_used_memory / max_dynamic_memory < 85%
 ```
 
-核心 SQL 沿用各子 workload。成功要求总内存或动态内存达到目标区间并持续多次采样。
+四类 lane 全部 ready 后才开始 `duration`。成功要求全部 lane 的直接证据、全部 tagged
+session、零错误以及节点 dynamic/process memory 相对 baseline 正增长。按最高使用率
+节点判断；任一节点达到 85% 立即失败并停止，禁止先汇总节点再算百分比。
 
 **恢复：** 停止所有子 workload，先关闭 cursor/事务，再 `DEALLOCATE ALL`、
 `RESET work_mem` 并关闭连接。
 
 ### 9.8 208 `memory_retention`
 
-**制造方法：** 先用 204 和 205 让指定会话内存稳定增长，然后停止执行新 SQL，但保持
-连接存活一个观察窗口。若内存没有随查询结束立即下降，即制造出“持续驻留”的泄漏
-症状。该名称刻意不用 `memory_leak`，因为外部负载不能证明数据库内核存在真实泄漏。
+**制造方法：** 将至少两个 owned session 拆分给 Plan 和 Cursor holder，完成准确对象
+分配后停止执行新 SQL，但保持连接、事务和对象存活整个 `duration` 静默观察窗口。
+成功要求静默期操作增量为 0、全部 tagged session 存活、分配后 session memory 明确
+增长，且末端仍保留至少 80% 的可归因增量。该名称刻意不用 `memory_leak`，因为外部
+负载只能证明 session memory retention，不能证明数据库内核存在真实泄漏。
 
 **恢复：** `CLOSE ALL`、`DEALLOCATE ALL`、`ROLLBACK`、关闭会话；恢复验证要求目标
 session 消失且节点内存开始回落。内存分配器未立即归还操作系统页面时，只能依据
@@ -1889,20 +1898,23 @@ SELECT 的 AccessShare 保持到事务结束，阻塞需要 AccessExclusive 的 
 
 ### 12.7 507 `lock_vacuum_blocks_ddl`
 
-**制造方法：** 先在大体量 `vacuum_targets` 中制造 dead tuples，启动普通 VACUUM；
-确认 VACUUM 正在运行后立即发起 DDL：
+**制造方法：** 每次 Prepare 在一个事务中 TRUNCATE 并重建固定 512 行宽表
+`vacuum_hold_targets`，连续两轮 UPDATE 后提交。gate 会话先持有 Share，使 VACUUM 的关系打开 AS 可以通过、但随后的 SUE 必须排队；VACUUM 会话设置
+session-local `vacuum_cost_delay=100` 和 `vacuum_cost_limit=1` 后排队；唯一列名的 DDL
+随后排队：
 
 ```sql
-VACUUM <S>.vacuum_targets;
+VACUUM <S>.vacuum_hold_targets;
 
-ALTER TABLE <S>.vacuum_targets
+ALTER TABLE <S>.vacuum_hold_targets
 ADD COLUMN ddl_<RUN> integer;
 ```
 
-如果 VACUUM 在 DDL 发起前已经完成，则本轮不算成功，按上限重新制造更大的 vacuum
-工作量。
+确认排队顺序后释放 gate 并丢弃 gate 阶段证据。成功只接受 VACUUM 已获 SUE、DDL 的
+AX 直接等待 VACUUM 的新证据；VACUUM 在 `duration` 前完成则失败。
 
-**恢复：** 取消 DDL，等待或取消 VACUUM；若列已创建则删除。
+**恢复：** 正常结束取消/回滚 DDL 后取消 VACUUM。Ctrl+C 直接断开测试连接；DDL 未提交，
+下次 507 会无条件重建小表，不需要后台清理。
 
 ### 12.8 508 `lock_ddl_blocks_vacuum`
 
@@ -1911,37 +1923,36 @@ ADD COLUMN ddl_<RUN> integer;
 ```sql
 -- session A
 BEGIN;
-LOCK TABLE <S>.vacuum_targets IN ACCESS EXCLUSIVE MODE;
+ALTER TABLE <S>.vacuum_hold_targets
+ADD COLUMN ddl_<RUN> integer;
 
 -- session B
-VACUUM <S>.vacuum_targets;
+VACUUM <S>.vacuum_hold_targets;
 ```
 
-成功证据为 VACUUM 等待 relation lock。
+成功证据为真实未提交 DDL 持有 AX，Og5 普通 VACUUM 在关系打开阶段请求的 AS
+直接等待它；后续 SUE 尚未发起，抽象 AX↔SUE 冲突由 531 覆盖。
 
 **恢复：** 取消 VACUUM，再回滚 A。
 
 ### 12.9 509 `lock_createindex_blocks_dml`
 
-**制造方法：** 对足够大的 benchmark 表执行普通 CREATE INDEX，并在其持有 Share 锁
-期间发起 DML：
+**制造方法：** 在显式事务中对专用小表完成普通 CREATE INDEX 但不提交，并在其持有
+Share 锁期间发起 DML：
 
 ```sql
+BEGIN;
 CREATE INDEX lock_ci_<RUN>_idx
-ON <S>.vacuum_targets (version, id);
+ON <S>.vacuum_hold_targets (version, id);
 
-UPDATE <S>.vacuum_targets
+UPDATE <S>.vacuum_hold_targets
 SET version = version + 1
 WHERE id = $1;
 ```
 
 运行前不使用并发建索引语法。成功要求 DML 的 RowExclusive 等待 CREATE INDEX。
 
-**恢复：** 取消 DML；等待或取消 CREATE INDEX。若索引已创建：
-
-```sql
-DROP INDEX <S>.lock_ci_<RUN>_idx;
-```
+**恢复：** 取消/回滚 DML，再回滚 CREATE INDEX 事务；索引从未提交，无需额外 DROP。
 
 ### 12.10 510 `lock_dml_blocks_createindex`
 
@@ -1950,18 +1961,18 @@ DROP INDEX <S>.lock_ci_<RUN>_idx;
 ```sql
 -- session A
 BEGIN;
-UPDATE <S>.vacuum_targets
+UPDATE <S>.vacuum_hold_targets
 SET version = version + 1
 WHERE id = 1;
 
 -- session B
 CREATE INDEX lock_ci_<RUN>_idx
-ON <S>.vacuum_targets (version, id);
+ON <S>.vacuum_hold_targets (version, id);
 ```
 
 成功要求 CREATE INDEX 明确等待 session A。
 
-**恢复：** 取消 B，回滚 A；若索引已创建则删除。
+**恢复：** 取消并回滚 B，再回滚 A；索引事务未提交，无需额外 DROP。
 
 ### 12.11 511 `lock_distributed_ddl_global`
 
@@ -2114,33 +2125,39 @@ ALTER COLUMN stats_target_key SET STATISTICS <ORIGINAL_TARGET>;
 ANALYZE <S>.plan_data (stats_target_key);
 ```
 
-### 13.3 602 `planchange_index_unusable`
-
-该场景合并旧编号 7 和 11。
+### 13.3 602 `planchange_stats_lookup`
 
 基准 SQL：
 
 ```sql
-SELECT count(*), sum(id)
+SELECT id, payload
 FROM <S>.plan_data
-WHERE index_unusable_key BETWEEN 100000 AND 150000;
+WHERE lookup_key = 500000;
 ```
 
 制造 SQL：
 
 ```sql
-ALTER INDEX <S>.plan_index_unusable_idx UNUSABLE;
+ALTER TABLE <S>.plan_data
+ALTER COLUMN lookup_key SET (n_distinct = 1);
+
+ANALYZE <S>.plan_data (lookup_key);
+
+ALTER TABLE <S>.plan_data
+ALTER COLUMN lookup_key RESET (n_distinct);
 ```
 
 恢复 SQL：
 
 ```sql
-ALTER INDEX <S>.plan_index_unusable_idx REBUILD;
+ANALYZE <S>.plan_data (lookup_key);
 ```
 
-恢复验证要求 `indisusable`、`indisready`、`indisvalid` 符合该产品的正常索引状态，
-并且 baseline SQL 重新使用目标索引。该语法必须通过能力探测；不能直接更新
-`pg_index` 系统目录。
+故障注入在 ANALYZE 后立即清除列选项，但不再次采集统计信息，所以最终只留下
+`pg_stats.n_distinct=1` 的过期统计信息。正常恢复只需手工 ANALYZE；若注入在最后一步前
+中断并残留 `n_distinct` override，则先 RESET 再 ANALYZE。恢复验证要求列选项中没有
+`n_distinct`，`pg_stats.n_distinct` 已回到真实基数，并且基准 SQL 重新使用
+`plan_data_lookup_idx`。
 
 ### 13.4 603 `planchange_stats_ndistinct`
 

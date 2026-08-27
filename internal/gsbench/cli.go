@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const Version = "v1.1.8"
+const Version = "v1.1.9"
 
 const ConfigEnv = "GSBENCH_CONFIG"
 
@@ -38,26 +38,29 @@ const (
 )
 
 type CLIOptions struct {
-	Command       string
-	ConfigPath    string
-	AllowRisk     RiskLevel
-	ScenarioCodes []ScenarioCode
-	Duration      time.Duration
-	PlanAction    PlanRunAction
-	PlanWorkers   int
-	Workers       int
-	TPWorkers     int
-	APWorkers     int
-	WorkMemKB     int64
-	PoolPercent   int
-	Sessions      int
-	ChainDepth    int
-	Profile       string
-	DryRun        bool
-	WithData      bool
-	RunID         string
-	DatasetBytes  int64
-	DatasetSize   string
+	Command           string
+	HelpTopic         string
+	ConfigPath        string
+	AllowRisk         RiskLevel
+	ScenarioCodes     []ScenarioCode
+	Duration          time.Duration
+	PlanAction        PlanRunAction
+	PlanWorkers       int
+	Workers           int
+	TPWorkers         int
+	APWorkers         int
+	WorkMemKB         int64
+	PoolPercent       int
+	Sessions          int
+	PlansPerSession   int
+	CursorsPerSession int
+	ChainDepth        int
+	Profile           string
+	DryRun            bool
+	WithData          bool
+	RunID             string
+	DatasetBytes      int64
+	DatasetSize       string
 }
 
 func ParseDatasetSize(value string) (int64, error) {
@@ -118,11 +121,43 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 		return CLIOptions{Command: "help"}, nil
 	}
 	command := strings.ToLower(args[0])
-	if command == "help" || command == "-h" || command == "--help" || command == "version" || command == "--version" || command == "-version" {
+	if command == "help" || command == "-h" || command == "--help" {
+		if len(args) > 2 {
+			return CLIOptions{}, fmt.Errorf(
+				"help accepts at most one topic",
+			)
+		}
+		topic := ""
+		if len(args) == 2 {
+			topic = strings.ToLower(strings.TrimSpace(args[1]))
+			if topic == "" {
+				return CLIOptions{}, fmt.Errorf("help topic must not be blank")
+			}
+		}
+		return CLIOptions{Command: "help", HelpTopic: topic}, nil
+	}
+	if command == "version" || command == "--version" || command == "-version" {
 		return CLIOptions{Command: command}, nil
 	}
 	if _, ok := lifecycleCommands[command]; !ok {
 		return CLIOptions{}, fmt.Errorf("unknown command %q", command)
+	}
+	if command == "run" {
+		for _, argument := range args[1:] {
+			if argument != "-h" && argument != "--help" {
+				continue
+			}
+			topic := "run"
+			for _, candidate := range args[1:] {
+				if candidate == "-h" || candidate == "--help" ||
+					strings.HasPrefix(candidate, "-") {
+					continue
+				}
+				topic = strings.ToLower(strings.TrimSpace(candidate))
+				break
+			}
+			return CLIOptions{Command: "help", HelpTopic: topic}, nil
+		}
 	}
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -142,6 +177,8 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 	flags.StringVar(&workMemText, "work-mem", "", "work_mem for scenarios 201/202 (kB, MB, or GB)")
 	flags.IntVar(&options.PoolPercent, "percent", 0, "positive target percent for scenarios 401/402")
 	flags.IntVar(&options.Sessions, "sessions", 0, "total holder plus waiter sessions for scenarios 501-503")
+	flags.IntVar(&options.PlansPerSession, "plans-per-session", 0, "prepared plans per session for optimized memory scenarios")
+	flags.IntVar(&options.CursorsPerSession, "cursors-per-session", 0, "open cursors per session for optimized memory scenarios")
 	flags.IntVar(&options.ChainDepth, "chain-depth", 0, "positive row wait chain depth for scenario 501")
 	flags.StringVar(&options.Profile, "profile", "", "data profile")
 	flags.BoolVar(&options.DryRun, "dry-run", false, "show actions without mutation")
@@ -173,6 +210,8 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 	workMemSet := false
 	percentSet := false
 	sessionsSet := false
+	plansPerSessionSet := false
+	cursorsPerSessionSet := false
 	chainDepthSet := false
 	flags.Visit(func(value *flag.Flag) {
 		switch value.Name {
@@ -196,19 +235,24 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 			percentSet = true
 		case "sessions":
 			sessionsSet = true
+		case "plans-per-session":
+			plansPerSessionSet = true
+		case "cursors-per-session":
+			cursorsPerSessionSet = true
 		case "chain-depth":
 			chainDepthSet = true
 		}
 	})
 	workerOverrideSet := workersSet || tpWorkersSet || apWorkersSet
-	lockOverrideSet := sessionsSet || chainDepthSet
+	sessionOverrideSet := sessionsSet || chainDepthSet
+	memoryObjectOverrideSet := plansPerSessionSet || cursorsPerSessionSet
 	if percentSet && command != "run" {
 		return CLIOptions{}, fmt.Errorf("--percent is only valid with run")
 	}
 	if percentSet && options.PoolPercent < 1 {
 		return CLIOptions{}, fmt.Errorf("--percent must be positive")
 	}
-	if (workerOverrideSet || planWorkersSet || workMemSet || lockOverrideSet) && command != "run" {
+	if (workerOverrideSet || planWorkersSet || workMemSet || sessionOverrideSet || memoryObjectOverrideSet) && command != "run" {
 		return CLIOptions{}, fmt.Errorf("workload overrides are only valid with run")
 	}
 	if (planWorkersSet && planWorkers <= 0) ||
@@ -223,8 +267,14 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 	if workersSet && (tpWorkersSet || apWorkersSet) {
 		return CLIOptions{}, fmt.Errorf("--workers cannot be combined with --tp-workers or --ap-workers")
 	}
-	if sessionsSet && options.Sessions < 2 {
-		return CLIOptions{}, fmt.Errorf("--sessions must be at least 2")
+	if sessionsSet && options.Sessions < 1 {
+		return CLIOptions{}, fmt.Errorf("--sessions must be positive")
+	}
+	if plansPerSessionSet && options.PlansPerSession < 1 {
+		return CLIOptions{}, fmt.Errorf("--plans-per-session must be positive")
+	}
+	if cursorsPerSessionSet && options.CursorsPerSession < 1 {
+		return CLIOptions{}, fmt.Errorf("--cursors-per-session must be positive")
 	}
 	if chainDepthSet && options.ChainDepth < 1 {
 		return CLIOptions{}, fmt.Errorf("--chain-depth must be positive")
@@ -338,6 +388,24 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 		workersSet = false
 		workerOverrideSet = tpWorkersSet || apWorkersSet
 	}
+	memoryResourceOverrides := workerOverrideSet || workMemSet || sessionsSet ||
+		plansPerSessionSet || cursorsPerSessionSet
+	if memoryResourceOverrides && len(options.ScenarioCodes) > 0 &&
+		isOptimizedMemoryResourceSelection(options.ScenarioCodes) {
+		if err := validateMemoryResourceOverrideCompatibility(
+			options.ScenarioCodes,
+			options.Workers,
+			options.WorkMemKB,
+			options.Sessions,
+			options.PlansPerSession,
+			options.CursorsPerSession,
+		); err != nil {
+			return CLIOptions{}, err
+		}
+		workerOverrideSet = false
+		workMemSet = false
+		sessionsSet = false
+	}
 	if (workerOverrideSet || workMemSet) && len(options.ScenarioCodes) > 0 {
 		if err := validateFixedWorkerOverrideCompatibility(
 			options.ScenarioCodes,
@@ -349,7 +417,7 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 			return CLIOptions{}, err
 		}
 	}
-	if lockOverrideSet && len(options.ScenarioCodes) > 0 {
+	if (sessionsSet || chainDepthSet) && len(options.ScenarioCodes) > 0 {
 		if err := validateLockOverrideCompatibility(
 			options.ScenarioCodes,
 			options.Sessions,
@@ -359,6 +427,59 @@ func ParseCLIArgs(args []string) (CLIOptions, error) {
 		}
 	}
 	return options, nil
+}
+
+func isOptimizedMemoryResourceSelection(codes []ScenarioCode) bool {
+	if len(codes) != 1 {
+		return false
+	}
+	switch codes[0] {
+	case 203, 204, 205, 207, 208:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateMemoryResourceOverrideCompatibility(
+	codes []ScenarioCode,
+	workers int,
+	workMemKB int64,
+	sessions int,
+	plansPerSession int,
+	cursorsPerSession int,
+) error {
+	if !isOptimizedMemoryResourceSelection(codes) {
+		return fmt.Errorf("memory resource overrides require exactly one scenario: 203, 204, 205, 207, or 208")
+	}
+	code := codes[0]
+	if workers > 0 && code != 203 {
+		return fmt.Errorf("--workers is only valid for memory resource scenario 203")
+	}
+	if workMemKB > 0 && code != 207 {
+		return fmt.Errorf("--work-mem is only valid for memory resource scenario 207")
+	}
+	if sessions > 0 {
+		minimum := 1
+		if code == 207 {
+			minimum = 4
+		} else if code == 208 {
+			minimum = 2
+		}
+		if sessions < minimum {
+			return fmt.Errorf("scenario %03d --sessions must be at least %d", code, minimum)
+		}
+		if code == 203 {
+			return fmt.Errorf("scenario 203 uses --workers, not --sessions")
+		}
+	}
+	if plansPerSession > 0 && code != 204 && code != 207 && code != 208 {
+		return fmt.Errorf("--plans-per-session requires scenario 204, 207, or 208")
+	}
+	if cursorsPerSession > 0 && code != 205 && code != 207 && code != 208 {
+		return fmt.Errorf("--cursors-per-session requires scenario 205, 207, or 208")
+	}
+	return nil
 }
 
 func validatePoolPercentOverride(
@@ -553,9 +674,12 @@ func RunCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		printUsage(stderr)
 		return 2
 	}
-	if options.Command == "help" || options.Command == "-h" || options.Command == "--help" {
+	if options.Command == "help" {
 		_, _ = io.WriteString(stdout, Banner(Version))
-		printUsage(stdout)
+		if err := printHelp(stdout, options.HelpTopic); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
 		return 0
 	}
 	switch options.Command {
@@ -590,22 +714,26 @@ func RunCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 func printUsage(w io.Writer) {
 	_, _ = io.WriteString(w, `Usage:
-	gsbench <init|run|status|stop|restore|cleanup|doctor|scenarios|version> [options]
+	gsbench <init|run|status|stop|restore|cleanup|doctor|scenarios|help|version> [options]
+	gsbench help locks
+	gsbench help memory
+	gsbench help SCENARIO
+	gsbench run SCENARIO --help
+	gsbench scenarios
   gsbench run [-s LIST] [-d DURATION]
   gsbench run SCENARIO[,SCENARIO...]
-  gsbench run 101 --workers N --duration DURATION
-  gsbench run 102 --workers N --duration DURATION
-  gsbench run 103 --tp-workers N --ap-workers N --duration DURATION
-  gsbench run 201 --workers N --work-mem VALUE --duration DURATION
-  gsbench run 202 --workers N --work-mem VALUE --duration DURATION
-  gsbench run 401 --percent N --duration DURATION
-  gsbench run 402 --percent N --duration DURATION
+  gsbench run 203 --workers N --duration DURATION
+  gsbench run 204 --sessions N --plans-per-session N --duration DURATION
+  gsbench run 205 --sessions N --cursors-per-session N --duration DURATION
+  gsbench run 207 --sessions N --work-mem VALUE --plans-per-session N --cursors-per-session N --duration DURATION
+  gsbench run 208 --sessions N --plans-per-session N --cursors-per-session N --duration DURATION
   gsbench run 501 --sessions N --chain-depth N --duration DURATION
   gsbench run 502 --sessions N --duration DURATION
   gsbench run 503 --sessions N --duration DURATION
-  gsbench run 601 init --worker N --duration DURATION
-  gsbench run 601 fault
-  gsbench run 601 recover              display-only recovery DDL/DML for scenario 601
+  gsbench run 504 --sessions EVEN_N --duration DURATION
+  gsbench run 505 --sessions N --duration DURATION
+  gsbench run 507 --sessions N --duration DURATION
+  gsbench run 520 --sessions N --duration DURATION
   gsbench restore [--run-id RUN_ID]    display all recovery DDL/DML; does not execute recovery SQL
   gsbench cleanup [--data]
   gsbench init --size 100GB
@@ -614,13 +742,15 @@ Options:
   -c, --config PATH       configuration file (legacy-compatible override)
   -s, --scenario LIST    comma-separated three-digit scenario codes or canonical names
   -d, --duration VALUE   pressure duration, for example 30s or 5m
-      --worker N         fixed workload workers for 601-606 init (--workers alias)
-      --workers N        fixed workers for scenarios 101/102 or 201/202
-      --tp-workers N     fixed TP workers for scenario 103 (use with --ap-workers)
-      --ap-workers N     fixed AP workers for scenario 103 (use with --tp-workers)
-      --work-mem VALUE   work_mem for scenarios 201/202: positive integer kB, MB, or GB
-      --percent N        positive target percentage for selected scenarios 401/402
-      --sessions N       total holder plus waiter sessions for scenarios 501-503
+      --worker N         fixed workload workers for supported init workflows (--workers alias)
+      --workers N        fixed workers for supported fixed-worker workloads
+      --tp-workers N     fixed TP workers (use with --ap-workers)
+      --ap-workers N     fixed AP workers (use with --tp-workers)
+      --work-mem VALUE   work_mem for supported memory workloads: positive integer kB, MB, or GB
+      --plans-per-session N    prepared plans per session for scenarios 204, 207, and 208
+      --cursors-per-session N  open cursors per session for scenarios 205, 207, and 208
+      --percent N        positive target percentage for supported pool workloads
+      --sessions N       scenario-specific workload session count; use gsbench help SCENARIO
       --chain-depth N    positive row wait chain depth for scenario 501 (default 1)
       --profile VALUE    data profile: quick or stress
       --dry-run          validate and show actions without workload mutation
@@ -633,17 +763,17 @@ Configuration:
   -c/--config > GSBENCH_CONFIG > ./gsbench.cfg > ./configs/gsbench.cfg
   > executable-dir/gsbench.cfg > executable-parent/configs/gsbench.cfg
 
-Scenarios:
+Individually optimized scenarios:
 `)
-	for _, definition := range implementedScenarioDefinitions() {
+	for _, definition := range optimizedScenarioDefinitions() {
 		_, _ = fmt.Fprintf(w, "  %03d=%s\n", definition.Code, definition.Name)
 	}
-	_, _ = io.WriteString(w, "  Run gsbench scenarios for implemented scenarios with risk and applicability.\n")
+	_, _ = io.WriteString(w, "  Only individually optimized scenarios are published by help and scenarios.\n")
 }
 
 func printScenarios(w io.Writer) {
 	_, _ = io.WriteString(w, "CODE  CATEGORY  NAME  RISK  APPLIES_TO\n")
-	for _, definition := range implementedScenarioDefinitions() {
+	for _, definition := range optimizedScenarioDefinitions() {
 		appliesTo := make([]string, len(definition.AppliesTo))
 		for i, class := range definition.AppliesTo {
 			appliesTo[i] = string(class)

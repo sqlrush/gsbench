@@ -1,10 +1,10 @@
 # gsbench
 
-`gsbench` 是面向 openGauss/GaussDB 的轻量故障与压力场景模拟工具。v1.1.8 会在运行前只读探测产品、拓扑、数据、元数据和执行计划；不符合场景预期的项目只输出 `PRECHECK_WARN`，不自动优化，也不阻挡场景执行。
+`gsbench` 是面向 openGauss/GaussDB 的轻量故障与压力场景模拟工具。v1.1.9 会在运行前只读探测产品、拓扑、数据、元数据和执行计划；不符合场景预期的项目只输出 `PRECHECK_WARN`，不自动优化，也不阻挡场景执行。
 
-发布使用请先看[Linux ARM64 安装手册](docs/gsbench/INSTALL.md)和[配置手册](docs/gsbench/CONFIG.md)；本轮自动化与现场待验证项见[2026-08-01 全场景测试报告](docs/gsbench/FULL_SCENARIO_REPORT_20260801.md)。
+发布使用请先看[Linux 安装手册](docs/gsbench/INSTALL.md)和[配置手册](docs/gsbench/CONFIG.md)；本轮自动化与现场待验证项见[2026-08-01 全场景测试报告](docs/gsbench/FULL_SCENARIO_REPORT_20260801.md)。
 
-当前轻量发布目录共 90 个场景：**65 个已注册可运行，25 个已编目但刻意延后**。这不是完整故障注入平台。
+当前轻量发布目录共 90 个场景：**66 个已注册可运行，24 个已编目但刻意延后**。公开帮助只展示已经逐一优化的 45 个场景。
 
 ## 快速开始
 
@@ -31,16 +31,16 @@ gsbench restore
 
 ## 已实现与延后目录
 
-已注册的 65 个 factory：
+已注册的 66 个 factory：
 
 - CPU：101–103。
 - 资源：201–205、207–208、301–304、321–322、331–333、401–404、801。
-- 锁：501–506、508–510、520–540（独立锁与锁冲突矩阵）。
+- 锁：501–510、520–540（独立锁与锁冲突矩阵）。
 - 执行计划/硬解析：601–606、621–625。
 
-以下 25 个代码已在 `gsbench scenarios` 中编目，但当前不注册：`206, 209, 305, 341–343, 405, 507, 511–512, 626, 701–706, 721–728`。延后原因是它们需要尚未验证的复杂编排或额外能力：全局缓存/计划缓存、检查点与 OOM 风险控制、外部网络故障 provider、分布式 pooler/全局锁视图、可证明的 VACUUM 持锁编排、主备控制，或分布式集群/节点故障协调。特别是 507 需要证明短暂、非事务 VACUUM 在 DDL waiter 启动时仍持有锁，当前不能可靠证明，因而不应报告成功。
+内部设计目录还保留 24 个未注册代码：`206, 209, 305, 341–343, 405, 511–512, 626, 701–706, 721–728`。它们不会出现在 `help` 或 `scenarios` 中。公开的 45 个逐一优化场景是 101–103、201–205、207–208、401–402、501–510、520–540、601–602。`gsbench help memory`、`gsbench help locks` 和 `gsbench help <场景>` 会展开完整命令、参数在本场景中的含义、duration 起点、成功证据、Ctrl+C 和正常清理语义。
 
-选择不适用的产品或拓扑、缺少指标/视图、数据或计划形态不符合预期时，v1.1.8 会记录告警并继续执行能够执行的部分；已编目但没有 factory 的代码仍为 `NOT_IMPLEMENTED`。真实 SQL、连接或故障注入失败只使当前场景失败，同一命令中的后续场景继续运行。
+选择不适用的产品或拓扑、缺少指标/视图、数据或计划形态不符合预期时，v1.1.9 会记录告警并继续执行能够执行的部分；已编目但没有 factory 的代码仍为 `NOT_IMPLEMENTED`。真实 SQL、连接或故障注入失败只使当前场景失败，同一命令中的后续场景继续运行。
 
 ## 常用运行示例
 
@@ -50,6 +50,13 @@ gsbench restore
 # work_mem 排序/Hash：固定 worker、每 worker 的 work_mem、持续时间
 gsbench run 201 --workers 8 --work-mem 256MB --duration 1m
 gsbench run 202 --workers 8 --work-mem 256MB --duration 1m
+
+# Shared Buffer、计划缓存、Session Context、总内存组合和静默驻留
+gsbench run 203 --workers 1 --duration 2m
+gsbench run 204 --sessions 2 --plans-per-session 256 --duration 2m
+gsbench run 205 --sessions 2 --cursors-per-session 256 --duration 2m
+gsbench run 207 --sessions 4 --work-mem 64MB --plans-per-session 64 --cursors-per-session 64 --duration 2m
+gsbench run 208 --sessions 2 --plans-per-session 256 --cursors-per-session 256 --duration 1m
 
 # I/O、网络资源场景
 gsbench run -s 301,321 -d 2m
@@ -109,9 +116,9 @@ gsbench restore
 gsbench run 602 recover
 ```
 
-`restore --dry-run` 与 `restore` 的只读语义相同，只为兼容旧脚本保留。输出项会标记 `PENDING`、`ALREADY_RESTORED`、`UNVERIFIED` 或 `CONFLICT`；冲突不会被静默覆盖。601/602 的恢复状态只看实时对象结构：601 检查规范唯一索引的定义与可用性，602 检查 `lookup_key` 是否仍有 `n_distinct` override。`meta_runs`/`meta_journal` 仅作审计和恢复 SQL 来源，不参与 active 判断、601/602 恢复判断或 fault 互斥。用户执行 SQL 后可再次运行相同命令复核。
+`restore --dry-run` 与 `restore` 的只读语义相同，只为兼容旧脚本保留。输出项会标记 `PENDING`、`ALREADY_RESTORED`、`UNVERIFIED` 或 `CONFLICT`；冲突不会被静默覆盖。601/602 的恢复状态只看实时对象结构：601 检查规范唯一索引的定义与可用性，602 同时检查 `lookup_key` 的列选项和 `pg_stats.n_distinct`。`meta_runs`/`meta_journal` 仅作审计和恢复 SQL 来源，不参与 active 判断、601/602 恢复判断或 fault 互斥。用户执行 SQL 后可再次运行相同命令复核。
 
-601/602 fault 每次执行都会先记录 `PLAN_FAULT_STATE ... source=live_catalog action=continue`。同场景重复 fault、不同场景已有历史或实时 fault 都不会被拒绝；非 `RESTORED` 状态只产生 `PRECHECK_WARN`。`meta_runs` 的 fault 起止记录是 best-effort 审计，失败只告警；`meta_journal` 仍必须在持久 DDL/DML 前成功写入，实际 journal、连接或 SQL 错误仍使命令失败。601 使用 `DROP INDEX IF EXISTS`，602 重复执行 `SET (n_distinct=1) + ANALYZE`。
+601/602 fault 每次执行都会先记录 `PLAN_FAULT_STATE ... source=live_catalog action=continue`。同场景重复 fault、不同场景已有历史或实时 fault 都不会被拒绝；非 `RESTORED` 状态只产生 `PRECHECK_WARN`。`meta_runs` 的 fault 起止记录是 best-effort 审计，失败只告警；`meta_journal` 仍必须在持久 DDL/DML 前成功写入，实际 journal、连接或 SQL 错误仍使命令失败。601 使用 `DROP INDEX IF EXISTS`；602 依次执行 `SET (n_distinct=1) + ANALYZE + RESET (n_distinct)`，最终只留下 `n_distinct=1` 的过期统计信息。正常完成后，用户只需执行 `ANALYZE <schema>.plan_data(lookup_key)` 即可恢复；若 fault 中断并残留列选项，恢复建议会先显示 `RESET` 再显示 `ANALYZE`。
 
 `gsbench stop` 只请求停止并取消/终止 gsbench 标记会话，不执行元数据恢复。普通 `cleanup` 也只清理会话；只有显式 `cleanup --data` 才在 schema 所有权校验后删除测试 schema。
 
@@ -121,7 +128,7 @@ Risk A 无额外开关。Risk B 还要求 `safety.allow_admin_mutation=true` 和
 
 不要在配置中写密码；使用 `database.password_env=GSBENCH_PASSWORD`，或以 `database.password_config` 引用同发布目录的 gstop 配置。日志会脱敏 DSN 密码，但配置文件仍应限制权限。
 
-`run.validation_enabled` 在 v1.1.8 中仅为兼容配置保留。产品/拓扑、容量、物理大小、数据布局、百分比目标和执行计划形态检查始终只记录告警，不自动优化、不阻挡运行。仍然硬失败的边界只有：配置/SQL 标识符等语法与注入防护、Risk B/C 显式授权、持久变更前 journal 写入，以及实际 SQL、连接、worker 或故障注入错误。
+`run.validation_enabled` 在 v1.1.9 中仅为兼容配置保留。产品/拓扑、容量、物理大小、数据布局、百分比目标和执行计划形态检查始终只记录告警，不自动优化、不阻挡运行。仍然硬失败的边界只有：配置/SQL 标识符等语法与注入防护、Risk B/C 显式授权、持久变更前 journal 写入，以及实际 SQL、连接、worker 或故障注入错误。
 
 ```ini
 [run]
@@ -136,7 +143,7 @@ validation_enabled = true
 |---|---|---:|
 | `SUCCESS` | 场景实际执行完成且没有告警 | 0 |
 | `COMPLETED_WITH_WARNINGS` | 场景执行完成，但前置/结果/恢复状态存在告警 | 0 |
-| `NOT_APPLICABLE` | 旧结果值；v1.1.8 运行路径通常降为告警并继续 | 0 |
+| `NOT_APPLICABLE` | 旧结果值；v1.1.9 运行路径通常降为告警并继续 | 0 |
 | `DEGRADED` | 运行但关键指标证据不可用，且使用声明降级路径 | 3 |
 | `NOT_IMPLEMENTED` | 已编目但当前没有 factory | 1 |
 | `FAILED` | 实际 SQL、连接、负载、故障注入或停止失败 | 1 |

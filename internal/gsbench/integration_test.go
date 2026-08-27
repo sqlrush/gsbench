@@ -54,7 +54,7 @@ func TestReleaseSmokeWithoutLiveDatabase(t *testing.T) {
 			command string
 			want    string
 		}{
-			{command: "help", want: "101=tp_cpu"},
+			{command: "help", want: "501=lock_row_chain"},
 			{command: "scenarios", want: "CODE  CATEGORY  NAME  RISK  APPLIES_TO"},
 		} {
 			var stdout, stderr bytes.Buffer

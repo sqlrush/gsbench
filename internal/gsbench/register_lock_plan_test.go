@@ -71,9 +71,6 @@ func (*planSerialTestExecutor) VerifyRestored(context.Context, Action) error {
 func TestLockScenarioFactoriesRegisterImplementedCodesOnly(t *testing.T) {
 	factories := LockScenarioFactories()
 	for code := ScenarioCode(501); code <= 510; code++ {
-		if code == 507 {
-			continue
-		}
 		if factories[code] == nil {
 			t.Fatalf("missing factory for %d", code)
 		}
@@ -83,7 +80,7 @@ func TestLockScenarioFactoriesRegisterImplementedCodesOnly(t *testing.T) {
 			t.Fatalf("missing factory for %d", code)
 		}
 	}
-	for _, code := range []ScenarioCode{507, 511, 512} {
+	for _, code := range []ScenarioCode{511, 512} {
 		if factories[code] != nil {
 			t.Fatalf("deferred code %d is registered", code)
 		}

@@ -19,19 +19,21 @@ var (
 )
 
 type Overrides struct {
-	ScenarioCodes []ScenarioCode
-	Duration      time.Duration
-	Workers       int
-	TPWorkers     int
-	APWorkers     int
-	WorkMemKB     int64
-	PoolPercent   int
-	Sessions      int
-	ChainDepth    int
-	Profile       string
-	DryRun        *bool
-	DatasetBytes  int64
-	DatasetSize   string
+	ScenarioCodes     []ScenarioCode
+	Duration          time.Duration
+	Workers           int
+	TPWorkers         int
+	APWorkers         int
+	WorkMemKB         int64
+	PoolPercent       int
+	Sessions          int
+	PlansPerSession   int
+	CursorsPerSession int
+	ChainDepth        int
+	Profile           string
+	DryRun            *bool
+	DatasetBytes      int64
+	DatasetSize       string
 }
 
 type DatabaseConfig struct {
@@ -69,16 +71,39 @@ type MemoryWorkloadConfig struct {
 	HashWorkMemKB int64
 }
 
+type MemoryResourceConfig struct {
+	ChurnWorkers               int
+	PlanSessions               int
+	PlansPerSession            int
+	CursorSessions             int
+	CursorsPerSession          int
+	TotalSessions              int
+	TotalWorkMemKB             int64
+	TotalPlansPerSession       int
+	TotalCursorsPerSession     int
+	RetentionSessions          int
+	RetentionPlansPerSession   int
+	RetentionCursorsPerSession int
+}
+
 type PoolTargetConfig struct {
 	ConnectionPercent int
 	ThreadPercent     int
 }
 
 type LockWorkloadConfig struct {
-	RowChainSessions       int
-	RowChainDepth          int
-	TableExclusiveSessions int
-	DDLWaitSessions        int
+	RowChainSessions             int
+	RowChainDepth                int
+	TableExclusiveSessions       int
+	DDLWaitSessions              int
+	DeadlockSessions             int
+	DDLBlocksDMLSessions         int
+	SelectBlocksDDLSessions      int
+	VacuumBlocksDDLSessions      int
+	DDLBlocksVacuumSessions      int
+	CreateIndexBlocksDMLSessions int
+	DMLBlocksCreateIndexSessions int
+	LockModeMatrixSessions       int
 }
 
 func (c LockWorkloadConfig) For(
@@ -91,6 +116,24 @@ func (c LockWorkloadConfig) For(
 		return c.TableExclusiveSessions, 1, true
 	case 503:
 		return c.DDLWaitSessions, 1, true
+	case 504:
+		return c.DeadlockSessions, 1, true
+	case 505:
+		return c.DDLBlocksDMLSessions, 1, true
+	case 506:
+		return c.SelectBlocksDDLSessions, 1, true
+	case 507:
+		return c.VacuumBlocksDDLSessions, 1, true
+	case 508:
+		return c.DDLBlocksVacuumSessions, 1, true
+	case 509:
+		return c.CreateIndexBlocksDMLSessions, 1, true
+	case 510:
+		return c.DMLBlocksCreateIndexSessions, 1, true
+	case 520, 521, 522, 523, 524, 525, 526,
+		527, 528, 529, 530, 531, 532, 533, 534,
+		535, 536, 537, 538, 539, 540:
+		return c.LockModeMatrixSessions, 1, true
 	default:
 		return 0, 0, false
 	}
@@ -135,6 +178,7 @@ type BenchConfig struct {
 	Run             RunConfig
 	FixedWorkers    FixedWorkerConfig
 	MemoryWorkloads MemoryWorkloadConfig
+	MemoryResources MemoryResourceConfig
 	LockWorkloads   LockWorkloadConfig
 	PoolTargets     PoolTargetConfig
 	Data            DataConfig
@@ -201,8 +245,8 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 	if err != nil {
 		return BenchConfig{}, err
 	}
-	parseWorkMem := func(key string) (int64, error) {
-		value := "256MB"
+	parseWorkMem := func(key, defaultValue string) (int64, error) {
+		value := defaultValue
 		if configured := raw.Get(key); configured != nil {
 			value = fmt.Sprint(configured)
 		}
@@ -212,11 +256,15 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 		}
 		return workMemKB, nil
 	}
-	sortWorkMemKB, err := parseWorkMem("scenario.memory_workmem_sort.work_mem")
+	sortWorkMemKB, err := parseWorkMem("scenario.memory_workmem_sort.work_mem", "256MB")
 	if err != nil {
 		return BenchConfig{}, err
 	}
-	hashWorkMemKB, err := parseWorkMem("scenario.memory_workmem_hash.work_mem")
+	hashWorkMemKB, err := parseWorkMem("scenario.memory_workmem_hash.work_mem", "256MB")
+	if err != nil {
+		return BenchConfig{}, err
+	}
+	totalWorkMemKB, err := parseWorkMem("scenario.memory_total_pressure.work_mem", "64MB")
 	if err != nil {
 		return BenchConfig{}, err
 	}
@@ -258,6 +306,42 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 			),
 			HashWorkMemKB: hashWorkMemKB,
 		},
+		MemoryResources: MemoryResourceConfig{
+			ChurnWorkers: raw.GetInt(
+				"scenario.memory_sharedbuffer_churn.workers", 1,
+			),
+			PlanSessions: raw.GetInt(
+				"scenario.memory_plancache_growth.sessions", 1,
+			),
+			PlansPerSession: raw.GetInt(
+				"scenario.memory_plancache_growth.plans_per_session", 256,
+			),
+			CursorSessions: raw.GetInt(
+				"scenario.memory_session_context_growth.sessions", 1,
+			),
+			CursorsPerSession: raw.GetInt(
+				"scenario.memory_session_context_growth.cursors_per_session", 256,
+			),
+			TotalSessions: raw.GetInt(
+				"scenario.memory_total_pressure.sessions", 4,
+			),
+			TotalWorkMemKB: totalWorkMemKB,
+			TotalPlansPerSession: raw.GetInt(
+				"scenario.memory_total_pressure.plans_per_session", 64,
+			),
+			TotalCursorsPerSession: raw.GetInt(
+				"scenario.memory_total_pressure.cursors_per_session", 64,
+			),
+			RetentionSessions: raw.GetInt(
+				"scenario.memory_retention.sessions", 2,
+			),
+			RetentionPlansPerSession: raw.GetInt(
+				"scenario.memory_retention.plans_per_session", 256,
+			),
+			RetentionCursorsPerSession: raw.GetInt(
+				"scenario.memory_retention.cursors_per_session", 256,
+			),
+		},
 		LockWorkloads: LockWorkloadConfig{
 			RowChainSessions: raw.GetInt(
 				"scenario.lock_row_chain.sessions", 2,
@@ -270,6 +354,30 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 			),
 			DDLWaitSessions: raw.GetInt(
 				"scenario.lock_ddl_wait.sessions", 2,
+			),
+			DeadlockSessions: raw.GetInt(
+				"scenario.lock_deadlock.sessions", 2,
+			),
+			DDLBlocksDMLSessions: raw.GetInt(
+				"scenario.lock_ddl_blocks_dml.sessions", 2,
+			),
+			SelectBlocksDDLSessions: raw.GetInt(
+				"scenario.lock_select_blocks_ddl.sessions", 2,
+			),
+			VacuumBlocksDDLSessions: raw.GetInt(
+				"scenario.lock_vacuum_blocks_ddl.sessions", 2,
+			),
+			DDLBlocksVacuumSessions: raw.GetInt(
+				"scenario.lock_ddl_blocks_vacuum.sessions", 2,
+			),
+			CreateIndexBlocksDMLSessions: raw.GetInt(
+				"scenario.lock_createindex_blocks_dml.sessions", 2,
+			),
+			DMLBlocksCreateIndexSessions: raw.GetInt(
+				"scenario.lock_dml_blocks_createindex.sessions", 2,
+			),
+			LockModeMatrixSessions: raw.GetInt(
+				"scenario.lock_mode_matrix.sessions", 2,
 			),
 		},
 		PoolTargets: PoolTargetConfig{
@@ -319,6 +427,9 @@ func LoadConfig(path string, overrides Overrides) (BenchConfig, error) {
 		)
 	}
 	if err := applyPoolTargetOverride(&cfg, overrides); err != nil {
+		return BenchConfig{}, err
+	}
+	if err := applyMemoryResourceOverrides(&cfg, overrides); err != nil {
 		return BenchConfig{}, err
 	}
 	if err := applyFixedWorkerOverrides(&cfg, overrides); err != nil {
@@ -484,14 +595,18 @@ func validateLockOverrideCompatibility(
 		return fmt.Errorf("lock session counts and chain depth must be positive")
 	}
 	has501 := false
+	has504 := false
 	for _, code := range codes {
-		if code < 501 || code > 503 {
+		if !isOptimizedLockScenario(code) {
 			return fmt.Errorf(
-				"--sessions/--chain-depth require only scenarios 501-503",
+				"--sessions/--chain-depth require only individually optimized lock scenarios",
 			)
 		}
 		if code == 501 {
 			has501 = true
+		}
+		if code == 504 {
+			has504 = true
 		}
 	}
 	if sessions > 0 && sessions < 2 {
@@ -505,12 +620,27 @@ func validateLockOverrideCompatibility(
 			"scenario 501 requires sessions >= chain_depth + 1",
 		)
 	}
+	if has504 && sessions > 0 {
+		if sessions < 2 || sessions > 10 {
+			return fmt.Errorf("scenario 504 --sessions must be in 2..10")
+		}
+		if sessions%2 != 0 {
+			return fmt.Errorf("scenario 504 --sessions must be even")
+		}
+	}
 	return nil
+}
+
+func isOptimizedLockScenario(code ScenarioCode) bool {
+	return code >= 501 && code <= 510 || code >= 520 && code <= 540
 }
 
 func applyFixedWorkerOverrides(cfg *BenchConfig, overrides Overrides) error {
 	if cfg == nil {
 		return fmt.Errorf("benchmark config is required")
+	}
+	if isOptimizedMemoryResourceSelection(cfg.Run.ScenarioCodes) {
+		return nil
 	}
 	if err := validateFixedWorkerOverrideCompatibility(
 		cfg.Run.ScenarioCodes,
@@ -556,6 +686,12 @@ func applyLockOverrides(cfg *BenchConfig, overrides Overrides) error {
 	if cfg == nil {
 		return fmt.Errorf("benchmark config is required")
 	}
+	if isOptimizedMemoryResourceSelection(cfg.Run.ScenarioCodes) {
+		if overrides.ChainDepth > 0 {
+			return fmt.Errorf("--chain-depth is only valid for optimized lock scenarios")
+		}
+		return nil
+	}
 	if err := validateLockOverrideCompatibility(
 		cfg.Run.ScenarioCodes,
 		overrides.Sessions,
@@ -572,11 +708,101 @@ func applyLockOverrides(cfg *BenchConfig, overrides Overrides) error {
 				cfg.LockWorkloads.TableExclusiveSessions = overrides.Sessions
 			case 503:
 				cfg.LockWorkloads.DDLWaitSessions = overrides.Sessions
+			case 504:
+				cfg.LockWorkloads.DeadlockSessions = overrides.Sessions
+			case 505:
+				cfg.LockWorkloads.DDLBlocksDMLSessions = overrides.Sessions
+			case 506:
+				cfg.LockWorkloads.SelectBlocksDDLSessions = overrides.Sessions
+			case 507:
+				cfg.LockWorkloads.VacuumBlocksDDLSessions = overrides.Sessions
+			case 508:
+				cfg.LockWorkloads.DDLBlocksVacuumSessions = overrides.Sessions
+			case 509:
+				cfg.LockWorkloads.CreateIndexBlocksDMLSessions = overrides.Sessions
+			case 510:
+				cfg.LockWorkloads.DMLBlocksCreateIndexSessions = overrides.Sessions
+			case 520, 521, 522, 523, 524, 525, 526,
+				527, 528, 529, 530, 531, 532, 533, 534,
+				535, 536, 537, 538, 539, 540:
+				cfg.LockWorkloads.LockModeMatrixSessions = overrides.Sessions
 			}
 		}
 	}
 	if overrides.ChainDepth > 0 {
 		cfg.LockWorkloads.RowChainDepth = overrides.ChainDepth
+	}
+	return nil
+}
+
+func applyMemoryResourceOverrides(cfg *BenchConfig, overrides Overrides) error {
+	if cfg == nil {
+		return fmt.Errorf("benchmark config is required")
+	}
+	requested := overrides.Workers > 0 || overrides.WorkMemKB > 0 ||
+		overrides.Sessions > 0 || overrides.PlansPerSession > 0 ||
+		overrides.CursorsPerSession > 0
+	if !isOptimizedMemoryResourceSelection(cfg.Run.ScenarioCodes) {
+		if overrides.PlansPerSession > 0 || overrides.CursorsPerSession > 0 {
+			return fmt.Errorf("memory object overrides require exactly one optimized memory resource scenario")
+		}
+		return nil
+	}
+	if !requested {
+		return nil
+	}
+	if err := validateMemoryResourceOverrideCompatibility(
+		cfg.Run.ScenarioCodes,
+		overrides.Workers,
+		overrides.WorkMemKB,
+		overrides.Sessions,
+		overrides.PlansPerSession,
+		overrides.CursorsPerSession,
+	); err != nil {
+		return err
+	}
+	switch cfg.Run.ScenarioCodes[0] {
+	case 203:
+		if overrides.Workers > 0 {
+			cfg.MemoryResources.ChurnWorkers = overrides.Workers
+		}
+	case 204:
+		if overrides.Sessions > 0 {
+			cfg.MemoryResources.PlanSessions = overrides.Sessions
+		}
+		if overrides.PlansPerSession > 0 {
+			cfg.MemoryResources.PlansPerSession = overrides.PlansPerSession
+		}
+	case 205:
+		if overrides.Sessions > 0 {
+			cfg.MemoryResources.CursorSessions = overrides.Sessions
+		}
+		if overrides.CursorsPerSession > 0 {
+			cfg.MemoryResources.CursorsPerSession = overrides.CursorsPerSession
+		}
+	case 207:
+		if overrides.Sessions > 0 {
+			cfg.MemoryResources.TotalSessions = overrides.Sessions
+		}
+		if overrides.WorkMemKB > 0 {
+			cfg.MemoryResources.TotalWorkMemKB = overrides.WorkMemKB
+		}
+		if overrides.PlansPerSession > 0 {
+			cfg.MemoryResources.TotalPlansPerSession = overrides.PlansPerSession
+		}
+		if overrides.CursorsPerSession > 0 {
+			cfg.MemoryResources.TotalCursorsPerSession = overrides.CursorsPerSession
+		}
+	case 208:
+		if overrides.Sessions > 0 {
+			cfg.MemoryResources.RetentionSessions = overrides.Sessions
+		}
+		if overrides.PlansPerSession > 0 {
+			cfg.MemoryResources.RetentionPlansPerSession = overrides.PlansPerSession
+		}
+		if overrides.CursorsPerSession > 0 {
+			cfg.MemoryResources.RetentionCursorsPerSession = overrides.CursorsPerSession
+		}
 	}
 	return nil
 }
@@ -633,10 +859,44 @@ func (c BenchConfig) Validate() error {
 		c.MemoryWorkloads.HashWorkMemKB <= 0 {
 		return fmt.Errorf("memory workload work_mem must be positive")
 	}
+	if c.MemoryResources.ChurnWorkers < 1 ||
+		c.MemoryResources.PlanSessions < 1 ||
+		c.MemoryResources.CursorSessions < 1 ||
+		c.MemoryResources.TotalSessions < 4 ||
+		c.MemoryResources.RetentionSessions < 2 ||
+		c.MemoryResources.TotalWorkMemKB < 1 {
+		return fmt.Errorf("optimized memory resource session, worker, and work_mem values are invalid")
+	}
+	for _, objects := range []int{
+		c.MemoryResources.PlansPerSession,
+		c.MemoryResources.CursorsPerSession,
+		c.MemoryResources.TotalPlansPerSession,
+		c.MemoryResources.TotalCursorsPerSession,
+		c.MemoryResources.RetentionPlansPerSession,
+		c.MemoryResources.RetentionCursorsPerSession,
+	} {
+		if objects < 1 || objects > 512 {
+			return fmt.Errorf("optimized memory objects per session must be in 1..512")
+		}
+	}
 	if c.LockWorkloads.RowChainSessions < 2 ||
 		c.LockWorkloads.TableExclusiveSessions < 2 ||
-		c.LockWorkloads.DDLWaitSessions < 2 {
+		c.LockWorkloads.DDLWaitSessions < 2 ||
+		c.LockWorkloads.DeadlockSessions < 2 ||
+		c.LockWorkloads.DDLBlocksDMLSessions < 2 ||
+		c.LockWorkloads.SelectBlocksDDLSessions < 2 ||
+		c.LockWorkloads.VacuumBlocksDDLSessions < 2 ||
+		c.LockWorkloads.DDLBlocksVacuumSessions < 2 ||
+		c.LockWorkloads.CreateIndexBlocksDMLSessions < 2 ||
+		c.LockWorkloads.DMLBlocksCreateIndexSessions < 2 ||
+		c.LockWorkloads.LockModeMatrixSessions < 2 {
 		return fmt.Errorf("lock workload sessions must be at least 2")
+	}
+	if c.LockWorkloads.DeadlockSessions > 10 {
+		return fmt.Errorf("scenario 504 sessions must be in 2..10")
+	}
+	if c.LockWorkloads.DeadlockSessions%2 != 0 {
+		return fmt.Errorf("scenario 504 sessions must be even")
 	}
 	if c.LockWorkloads.RowChainDepth < 1 {
 		return fmt.Errorf("lock row chain depth must be positive")

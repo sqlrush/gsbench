@@ -119,7 +119,7 @@ func NewDatasetManagerWithValidation(
 	validationEnabled bool,
 	progress ...DatasetProgress,
 ) *DatasetManager {
-	_ = validationEnabled // accepted for v1.1.7 config compatibility; advisory-only in v1.1.8
+	_ = validationEnabled // accepted for v1.1.7 config compatibility; advisory-only since v1.1.8
 	manager := &DatasetManager{
 		exec:              exec,
 		validationEnabled: true,
@@ -390,6 +390,10 @@ func datasetBatches(schema string, targetBytes int64) []TableBatch {
 		scalable("vacuum_targets", 5, 1_152, 100_000, fmt.Sprintf(`INSERT INTO %s.vacuum_targets
 			(dist_key,id,group_id,version,payload,updated_at)
 			SELECT mod(g,1048576)+1,g,mod(g,1000),0,repeat('v',900),current_timestamp
+			FROM generate_series($1,$2) AS g`, schema)),
+		fixed("vacuum_hold_targets", 512, 2_048, fmt.Sprintf(`INSERT INTO %s.vacuum_hold_targets
+			(dist_key,id,version,payload,updated_at)
+			SELECT g,g,0,repeat('q',1800),current_timestamp
 			FROM generate_series($1,$2) AS g`, schema)),
 	}
 }

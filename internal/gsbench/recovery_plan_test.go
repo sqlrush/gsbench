@@ -177,7 +177,7 @@ func TestReconcile601RecoveryUsesOnlyLiveIndexState(t *testing.T) {
 	}
 }
 
-func TestReconcile602RecoveryKeepsResetAndAnalyzeTogether(t *testing.T) {
+func TestReconcile602StaleStatisticsRecoveryUsesAnalyzeOnly(t *testing.T) {
 	plan := RecoveryPlan{Items: []RecoveryPlanItem{
 		{
 			RunID: "old-602", ScenarioCode: 602, Kind: ActionSQLMutation,
@@ -192,29 +192,43 @@ func TestReconcile602RecoveryKeepsResetAndAnalyzeTogether(t *testing.T) {
 			State:  RecoveryAlreadyRestored,
 		},
 	}}
-	for _, state := range []PlanFaultLiveState{PlanFaultPresent, PlanFaultDrifted} {
-		t.Run(string(state), func(t *testing.T) {
-			got, err := ReconcilePlanRecoveryWithLiveState(
-				plan,
-				PlanFaultInspection{Code: 602, State: state},
-				"gsbench",
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got.Items) != 1 {
-				t.Fatalf("items=%+v", got.Items)
-			}
-			want := []string{
-				`ALTER TABLE "gsbench".plan_data ALTER COLUMN lookup_key RESET (n_distinct);`,
-				`ANALYZE "gsbench".plan_data(lookup_key);`,
-			}
-			if got.Items[0].RunID != "old-602" ||
-				got.Items[0].State != RecoveryPending ||
-				!reflect.DeepEqual(got.Items[0].Statements, want) {
-				t.Fatalf("item=%+v want=%q", got.Items[0], want)
-			}
-		})
+	got, err := ReconcilePlanRecoveryWithLiveState(
+		plan,
+		PlanFaultInspection{Code: 602, State: PlanFaultPresent},
+		"gsbench",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Items) != 1 {
+		t.Fatalf("items=%+v", got.Items)
+	}
+	want := []string{`ANALYZE "gsbench".plan_data(lookup_key);`}
+	if got.Items[0].RunID != "old-602" ||
+		got.Items[0].State != RecoveryPending ||
+		!reflect.DeepEqual(got.Items[0].Statements, want) {
+		t.Fatalf("item=%+v want=%q", got.Items[0], want)
+	}
+}
+
+func TestReconcile602LeakedOverrideRecoveryResetsBeforeAnalyze(t *testing.T) {
+	got, err := ReconcilePlanRecoveryWithLiveState(
+		RecoveryPlan{},
+		PlanFaultInspection{
+			Code: 602, State: PlanFaultPresent, NeedsOverrideReset: true,
+		},
+		"gsbench",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := recoveryItemForScenario(t, got, 602)
+	want := []string{
+		`ALTER TABLE "gsbench".plan_data ALTER COLUMN lookup_key RESET (n_distinct);`,
+		`ANALYZE "gsbench".plan_data(lookup_key);`,
+	}
+	if item.State != RecoveryPending || !reflect.DeepEqual(item.Statements, want) {
+		t.Fatalf("item=%+v want=%q", item, want)
 	}
 }
 

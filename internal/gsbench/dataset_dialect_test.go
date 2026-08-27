@@ -18,7 +18,7 @@ func TestDatasetDialectContainsEveryDesignedObject(t *testing.T) {
 		"lock_mode_targets", "ddl_global_1", "ddl_global_2", "ddl_global_3", "ddl_global_4",
 		"dist_lock_targets", "replication_targets", "replication_conflict_targets",
 		"cluster_skew_data", "dist_join_data", "dist_small_hash", "dist_txn_targets",
-		"vacuum_targets",
+		"vacuum_targets", "vacuum_hold_targets",
 	}
 	indexNames := []string{
 		"accounts_customer_idx", "orders_customer_idx", "order_items_order_idx",
@@ -44,8 +44,8 @@ func TestDatasetDialectContainsEveryDesignedObject(t *testing.T) {
 		}
 		target[object.Name] = true
 	}
-	if len(gotTables) != 33 || len(gotIndexes) != 16 {
-		t.Fatalf("catalog tables=%d want=33 indexes=%d want=16",
+	if len(gotTables) != 34 || len(gotIndexes) != 16 {
+		t.Fatalf("catalog tables=%d want=34 indexes=%d want=16",
 			len(gotTables), len(gotIndexes))
 	}
 	for _, table := range tableNames {
@@ -184,7 +184,7 @@ func TestDistributedDatasetDistributionGoldenMatchesEveryTable(t *testing.T) {
 		"replication_conflict_targets": "dist_key",
 		"cluster_skew_data":            "skew_key", "dist_join_data": "dist_key",
 		"dist_small_hash": "dist_key", "dist_txn_targets": "dist_key",
-		"vacuum_targets": "dist_key",
+		"vacuum_targets": "dist_key", "vacuum_hold_targets": "dist_key",
 	}
 	tableCount := 0
 	for _, statement := range statements {
@@ -225,7 +225,7 @@ func TestDistributedDatasetDistributionGoldenMatchesEveryTable(t *testing.T) {
 				object.Name, shape.PrimaryKey, key)
 		}
 	}
-	if tableCount != 33 || len(replicated)+len(hashKey) != 33 {
+	if tableCount != 34 || len(replicated)+len(hashKey) != 34 {
 		t.Fatalf("table golden coverage=%d catalog=%d", len(replicated)+len(hashKey), tableCount)
 	}
 }
@@ -288,6 +288,27 @@ func TestDatasetBatchPlansContainEveryPublicInitObject(t *testing.T) {
 	}
 }
 
+func TestDatasetContainsDedicatedSmallVacuumHoldFixture(t *testing.T) {
+	dialect := DatasetDialectFor(Environment{
+		Product: ProductOpenGauss, Topology: TopologyStandalone,
+	})
+	ddl := strings.Join(dialect.TableDDL("gsbench"), "\n")
+	if !strings.Contains(ddl, `CREATE TABLE "gsbench".vacuum_hold_targets`) ||
+		!strings.Contains(ddl, "version bigint NOT NULL") ||
+		!strings.Contains(ddl, "payload varchar(2048)") {
+		t.Fatalf("dedicated vacuum fixture DDL missing:\n%s", ddl)
+	}
+	batch := datasetBatchByName(
+		t,
+		dialect.BatchPlans("gsbench", 100<<30),
+		"vacuum_hold_targets",
+	)
+	if batch.Rows != 512 || batch.WeightPercent != 0 ||
+		!strings.Contains(batch.InsertSQL, "repeat('q',1800)") {
+		t.Fatalf("vacuum hold batch=%+v", batch)
+	}
+}
+
 func TestDatasetBatchPlansUseDesignedCapacityFormula(t *testing.T) {
 	batches := DatasetDialectFor(Environment{}).BatchPlans("gsbench", 100<<30)
 	fact := datasetBatchByName(t, batches, "fact_sales")
@@ -326,6 +347,7 @@ func TestEveryDatasetBatchMatchesGoldenFormulaAndInsertContract(t *testing.T) {
 		"lock_mode_targets": 1_000, "ddl_global_1": 10_000,
 		"ddl_global_2": 10_000, "ddl_global_3": 10_000,
 		"ddl_global_4": 10_000, "dist_lock_targets": 100_000,
+		"vacuum_hold_targets": 512,
 	}
 	if len(batches) != len(scalable)+len(fixedRows) {
 		t.Fatalf("batch count=%d golden=%d", len(batches), len(scalable)+len(fixedRows))

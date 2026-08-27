@@ -99,10 +99,13 @@ func LockScenarioFactories() map[ScenarioCode]ScenarioFactory {
 		}
 	}
 	for code := ScenarioCode(501); code <= 510; code++ {
-		// A short nontransactional VACUUM cannot reliably prove it still owns
-		// ShareUpdateExclusive before the DDL waiter starts. Keep 507 deferred
-		// until that heavier orchestration is available rather than report it.
 		if code == 507 {
+			factories[code] = func(
+				ScenarioDefinition,
+				Environment,
+			) (Scenario, error) {
+				return NewVacuumBlocksDDLScenario(), nil
+			}
 			continue
 		}
 		register(code)

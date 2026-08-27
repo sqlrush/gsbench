@@ -21,7 +21,11 @@ func (s *LockScenario) Code() ScenarioCode { return s.definition.Code }
 func (s *LockScenario) Name() string       { return s.definition.Name }
 func (s *LockScenario) Strategy() string   { return "transaction_safe_lock" }
 func (s *LockScenario) OwnsWorkloadDuration() bool {
-	return s.definition.Code >= 501 && s.definition.Code <= 503
+	return isOptimizedLockScenario(s.definition.Code) &&
+		s.definition.Code != 507
+}
+func (s *LockScenario) FastExitOnInterrupt() bool {
+	return isOptimizedLockScenario(s.definition.Code)
 }
 
 func (s *LockScenario) configureDefinition(rt *Runtime) error {
@@ -34,7 +38,7 @@ func (s *LockScenario) configureDefinition(rt *Runtime) error {
 	if !ok {
 		return errLockDefinitionUnavailable(s.definition.Code)
 	}
-	if s.definition.Code >= 501 && s.definition.Code <= 503 {
+	if isOptimizedLockScenario(s.definition.Code) {
 		configured, err := configureLockDefinition(
 			definition,
 			rt.Config.LockWorkloads,

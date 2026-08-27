@@ -93,7 +93,7 @@ func TestOnlyConfigurableLockScenariosOwnWorkloadDuration(t *testing.T) {
 		{code: 501, want: true},
 		{code: 502, want: true},
 		{code: 503, want: true},
-		{code: 504, want: false},
+		{code: 504, want: true},
 	} {
 		scenario := &LockScenario{definition: LockDefinition{Code: test.code}}
 		if got := scenario.OwnsWorkloadDuration(); got != test.want {

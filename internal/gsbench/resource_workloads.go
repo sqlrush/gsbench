@@ -376,10 +376,16 @@ func ResourceScenarioFactories() map[ScenarioCode]ScenarioFactory {
 			switch code {
 			case 201, 202:
 				return newWorkMemScenario(code, definition.Name)
+			case 203:
+				return newMemoryChurnScenario(definition.Name), nil
+			case 204:
+				return newPlanCacheGrowthScenario(definition.Name), nil
+			case 205:
+				return newSessionContextGrowthScenario(definition.Name), nil
 			case 207:
-				return newTotalMemoryScenario(definition.Name), nil
+				return newOptimizedTotalMemoryScenario(definition.Name), nil
 			case 208:
-				return newMemoryRetentionScenario(definition.Name), nil
+				return newOptimizedMemoryRetentionScenario(definition.Name), nil
 			case 403:
 				return newConnectionChurnScenario(definition.Name), nil
 			case 404:

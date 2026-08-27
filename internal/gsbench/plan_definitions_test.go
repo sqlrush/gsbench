@@ -170,7 +170,7 @@ func TestPlanchangeStatsTargetDropsAndRecreatesCanonicalUniqueIndex(t *testing.T
 	}
 }
 
-func TestPlanchangeStatsLookupOverridesAndRestoresLookupCardinality(
+func TestPlanchangeStatsLookupLeavesOnlyStaleStatisticsForAnalyzeRecovery(
 	t *testing.T,
 ) {
 	mutations, err := PlanMutationSet(
@@ -181,15 +181,17 @@ func TestPlanchangeStatsLookupOverridesAndRestoresLookupCardinality(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mutations) != 2 {
+	if len(mutations) != 3 {
 		t.Fatalf("mutations=%+v", mutations)
 	}
 	wantForward := []string{
 		`ALTER TABLE "Bench".plan_data ALTER COLUMN lookup_key SET (n_distinct=1)`,
 		`ANALYZE "Bench".plan_data(lookup_key)`,
+		`ALTER TABLE "Bench".plan_data ALTER COLUMN lookup_key RESET (n_distinct)`,
 	}
 	wantInverse := []string{
 		`ALTER TABLE "Bench".plan_data ALTER COLUMN lookup_key RESET (n_distinct)`,
+		`ANALYZE "Bench".plan_data(lookup_key)`,
 		`ANALYZE "Bench".plan_data(lookup_key)`,
 	}
 	for index := range mutations {
@@ -438,6 +440,7 @@ func TestCombinedPlanStatisticsRestoreExecutesPrerequisitesBeforeAnalyze(
 		`ALTER TABLE "gsbench".plan_data ALTER COLUMN lookup_key RESET (n_distinct)`,
 		`SESSION: SET default_statistics_target=-2 | ANALYZE "gsbench".plan_data ((stats_corr_a,stats_corr_b)) | RESET default_statistics_target`,
 		`ANALYZE "gsbench".plan_data(stats_ndistinct_key)`,
+		`ANALYZE "gsbench".plan_data(lookup_key)`,
 		`ANALYZE "gsbench".plan_data(lookup_key)`,
 	}
 	if !reflect.DeepEqual(database.events, want) {

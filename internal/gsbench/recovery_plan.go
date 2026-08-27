@@ -400,13 +400,18 @@ func planFaultRecoveryStatements(
 		return statements, nil
 	case ScenarioCode(602):
 		table := quotedSchema + ".plan_data"
-		return []string{
-			recoverySQLStatement(
-				"ALTER TABLE " + table +
+		statements := make([]string, 0, 2)
+		if inspection.NeedsOverrideReset {
+			statements = append(statements, recoverySQLStatement(
+				"ALTER TABLE "+table+
 					" ALTER COLUMN lookup_key RESET (n_distinct)",
-			),
-			recoverySQLStatement("ANALYZE " + table + "(lookup_key)"),
-		}, nil
+			))
+		}
+		statements = append(
+			statements,
+			recoverySQLStatement("ANALYZE "+table+"(lookup_key)"),
+		)
+		return statements, nil
 	default:
 		return nil, fmt.Errorf(
 			"scenario %03d has no canonical plan fault recovery",

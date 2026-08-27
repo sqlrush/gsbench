@@ -171,10 +171,18 @@ func TestConfigLoadsDefaultsAndDurations(t *testing.T) {
 		t.Fatalf("memory workload defaults = %+v", cfg.MemoryWorkloads)
 	}
 	if cfg.LockWorkloads != (LockWorkloadConfig{
-		RowChainSessions:       2,
-		RowChainDepth:          1,
-		TableExclusiveSessions: 2,
-		DDLWaitSessions:        2,
+		RowChainSessions:             2,
+		RowChainDepth:                1,
+		TableExclusiveSessions:       2,
+		DDLWaitSessions:              2,
+		DeadlockSessions:             2,
+		DDLBlocksDMLSessions:         2,
+		SelectBlocksDDLSessions:      2,
+		VacuumBlocksDDLSessions:      2,
+		DDLBlocksVacuumSessions:      2,
+		CreateIndexBlocksDMLSessions: 2,
+		DMLBlocksCreateIndexSessions: 2,
+		LockModeMatrixSessions:       2,
 	}) {
 		t.Fatalf("lock workload defaults = %+v", cfg.LockWorkloads)
 	}
@@ -363,6 +371,77 @@ work_mem = 1GB
 	}
 }
 
+func TestConfigLoadsOptimizedMemoryResourceSettings(t *testing.T) {
+	body := minimalConfig() + `
+[scenario.memory_sharedbuffer_churn]
+workers = 3
+
+[scenario.memory_plancache_growth]
+sessions = 2
+plans_per_session = 96
+
+[scenario.memory_session_context_growth]
+sessions = 4
+cursors_per_session = 128
+
+[scenario.memory_total_pressure]
+sessions = 8
+work_mem = 64MB
+plans_per_session = 32
+cursors_per_session = 48
+
+[scenario.memory_retention]
+sessions = 6
+plans_per_session = 80
+cursors_per_session = 120
+`
+	cfg, err := LoadConfig(writeTestConfig(t, body), Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := MemoryResourceConfig{
+		ChurnWorkers:               3,
+		PlanSessions:               2,
+		PlansPerSession:            96,
+		CursorSessions:             4,
+		CursorsPerSession:          128,
+		TotalSessions:              8,
+		TotalWorkMemKB:             64 * 1024,
+		TotalPlansPerSession:       32,
+		TotalCursorsPerSession:     48,
+		RetentionSessions:          6,
+		RetentionPlansPerSession:   80,
+		RetentionCursorsPerSession: 120,
+	}
+	if cfg.MemoryResources != want {
+		t.Fatalf("memory resources=%+v want=%+v", cfg.MemoryResources, want)
+	}
+}
+
+func TestOptimizedMemoryResourceOverridesFollowFinalScenario(t *testing.T) {
+	body := strings.Replace(
+		minimalConfig(),
+		"scenarios = tp_cpu",
+		"scenarios = 207",
+		1,
+	)
+	cfg, err := LoadConfig(writeTestConfig(t, body), Overrides{
+		Sessions:          8,
+		WorkMemKB:         96 * 1024,
+		PlansPerSession:   24,
+		CursorsPerSession: 40,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MemoryResources.TotalSessions != 8 ||
+		cfg.MemoryResources.TotalWorkMemKB != 96*1024 ||
+		cfg.MemoryResources.TotalPlansPerSession != 24 ||
+		cfg.MemoryResources.TotalCursorsPerSession != 40 {
+		t.Fatalf("memory resource overrides=%+v", cfg.MemoryResources)
+	}
+}
+
 func TestConfigLoadsLockWorkloadScenarioSettings(t *testing.T) {
 	body := minimalConfig() + `
 [scenario.lock_row_chain]
@@ -380,10 +459,18 @@ sessions = 6
 		t.Fatal(err)
 	}
 	want := LockWorkloadConfig{
-		RowChainSessions:       10,
-		RowChainDepth:          3,
-		TableExclusiveSessions: 8,
-		DDLWaitSessions:        6,
+		RowChainSessions:             10,
+		RowChainDepth:                3,
+		TableExclusiveSessions:       8,
+		DDLWaitSessions:              6,
+		DeadlockSessions:             2,
+		DDLBlocksDMLSessions:         2,
+		SelectBlocksDDLSessions:      2,
+		VacuumBlocksDDLSessions:      2,
+		DDLBlocksVacuumSessions:      2,
+		CreateIndexBlocksDMLSessions: 2,
+		DMLBlocksCreateIndexSessions: 2,
+		LockModeMatrixSessions:       2,
 	}
 	if cfg.LockWorkloads != want {
 		t.Fatalf("lock workloads=%+v want=%+v", cfg.LockWorkloads, want)
@@ -504,10 +591,18 @@ sessions = 5
 		t.Fatal(err)
 	}
 	want := LockWorkloadConfig{
-		RowChainSessions:       10,
-		RowChainDepth:          3,
-		TableExclusiveSessions: 3,
-		DDLWaitSessions:        10,
+		RowChainSessions:             10,
+		RowChainDepth:                3,
+		TableExclusiveSessions:       3,
+		DDLWaitSessions:              10,
+		DeadlockSessions:             2,
+		DDLBlocksDMLSessions:         2,
+		SelectBlocksDDLSessions:      2,
+		VacuumBlocksDDLSessions:      2,
+		DDLBlocksVacuumSessions:      2,
+		CreateIndexBlocksDMLSessions: 2,
+		DMLBlocksCreateIndexSessions: 2,
+		LockModeMatrixSessions:       2,
 	}
 	if configured.LockWorkloads != want {
 		t.Fatalf("lock overrides=%+v want=%+v", configured.LockWorkloads, want)

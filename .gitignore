@@ -1,6 +1,10 @@
 /gsbench
 /logs/
 /.worktrees/
+/.codex-tmp/
+/task_plan.md
+/findings.md
+/progress.md
 *.out
 *.test
 .DS_Store

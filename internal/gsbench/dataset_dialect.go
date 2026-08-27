@@ -271,6 +271,12 @@ func logicalDatasetDDL(schema string) []string {
 	payload varchar(1024),
 	updated_at timestamp NOT NULL,
 	PRIMARY KEY (dist_key, id)`, "@HASH(dist_key)"),
+		table("vacuum_hold_targets", `	dist_key bigint NOT NULL,
+	id bigint NOT NULL,
+	version bigint NOT NULL,
+	payload varchar(2048),
+	updated_at timestamp NOT NULL,
+	PRIMARY KEY (dist_key, id)`, "@HASH(dist_key)"),
 	}
 	ddl = append(ddl,
 		index("accounts_customer_idx", "accounts", "customer_id, dist_key, id"),

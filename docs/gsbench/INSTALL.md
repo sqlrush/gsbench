@@ -1,20 +1,20 @@
-# gsbench v1.1.8 Linux ARM64 安装与操作手册
+# gsbench v1.1.9 Linux 安装与操作手册
 
-本文适用于 `gsbench v1.1.8` Linux ARM64 发布包。完整功能、场景范围和结果含义见[使用说明](README.md)，配置项见[配置手册](CONFIG.md)。
+本文适用于 `gsbench v1.1.9` Linux AMD64 和 ARM64 发布包。完整功能、场景范围和结果含义见[使用说明](README.md)，配置项见[配置手册](CONFIG.md)。
 
 ## 1. 安装
 
-先确认目标主机是 64 位 ARM：
+先确认目标主机架构：
 
 ```sh
 uname -m
 ```
 
-输出应为 `aarch64` 或 `arm64`。将发布包复制到测试主机后执行：
+`x86_64` 使用 `linux-amd64` 包，`aarch64` 或 `arm64` 使用 `linux-arm64` 包。将对应发布包复制到测试主机后执行（下面的 `<arch>` 替换为 `amd64` 或 `arm64`）：
 
 ```sh
-tar -xzf gsbench-v1.1.8-linux-arm64-YYYYMMDD.tar.gz
-cd gsbench-v1.1.8-linux-arm64-YYYYMMDD
+tar -xzf gsbench-v1.1.9-linux-<arch>.tar.gz
+cd gsbench-v1.1.9-linux-<arch>
 sha256sum -c SHA256SUMS
 chmod 0755 bin/gsbench
 chmod 0600 configs/gsbench.cfg
@@ -24,7 +24,7 @@ file bin/gsbench
 ./bin/gsbench scenarios
 ```
 
-`file` 应显示 ARM aarch64/ARM64 Linux 可执行文件，`version` 应显示 `v1.1.8`。如果发布包未附带 `SHA256SUMS`，应先向提供方取得校验值，不能跳过来源校验后直接在数据库主机运行。
+`file` 应显示与所选架构一致的 64 位 Linux 可执行文件，`version` 应显示 `v1.1.9`。如果发布包未附带 `SHA256SUMS`，应先向提供方取得校验值，不能跳过来源校验后直接在数据库主机运行。
 
 ## 2. 配置数据库连接
 
@@ -101,6 +101,8 @@ GSBENCH_CFG="$PWD/configs/gsbench.cfg"
 
 602–606 只需将三条命令换成同一编号。这六个场景会修改同一组执行计划状态，一次只能运行一个。`--duration` 从终端一显示 `RUNNING`、worker 开始造流时计时，不包含此前的基线准备时间，并需覆盖故障与恢复观察时间；在终端一第一次按 Ctrl+C 会立即停止流量并退出。
 
+602 正常完成 fault 后已经清除了临时 `n_distinct` 列选项，只保留错误的已存统计信息。此时可以不运行 `gsbench run 602 recover`，直接手工执行 `ANALYZE <实际schema>.plan_data(lookup_key)` 恢复；若 fault 中途失败或被终止，应先运行 recover 查看是否还需要执行 `RESET (n_distinct)`。
+
 `fault` 必须在同编号 `init` 仍存活时执行，它同步完成一次故障注入后退出。`recover` 只展示同编号场景的恢复 DDL/DML，不执行；即使 `init` 已退出，仍可查看建议。
 
 ## 4. 恢复与清理
@@ -134,7 +136,7 @@ GSBENCH_CFG="$PWD/configs/gsbench.cfg"
 validation_enabled = false
 ```
 
-该键在 v1.1.8 中只为兼容旧配置保留。模型、容量、物理大小、产品/拓扑、数据布局和执行计划检查始终只输出告警，不优化、不阻挡；真实 SQL、连接、负载和故障注入错误仍使当前场景失败。
+该键在 v1.1.9 中只为兼容旧配置保留。模型、容量、物理大小、产品/拓扑、数据布局和执行计划检查始终只输出告警，不优化、不阻挡；真实 SQL、连接、负载和故障注入错误仍使当前场景失败。
 
 Risk B/C 双重授权、SQL/schema 注入防护和持久变更前 journal 记录仍是硬边界。
 

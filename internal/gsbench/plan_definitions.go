@@ -128,6 +128,7 @@ func PlanMutationSet(runID, schema, scenario string) ([]Mutation, error) {
 		verifyNDistinct := `SELECT count(*) FROM pg_attribute WHERE attrelid='` +
 			table + `'::regclass AND attname='lookup_key' AND ` +
 			`COALESCE(array_to_string(attoptions,','),'') NOT LIKE '%n_distinct=%'`
+		analyze := "ANALYZE " + table + "(lookup_key)"
 		return []Mutation{
 			base(
 				"statistics_lookup_ndistinct",
@@ -142,9 +143,18 @@ func PlanMutationSet(runID, schema, scenario string) ([]Mutation, error) {
 			base(
 				"statistics_lookup_analyze",
 				table+".lookup_key analyze",
-				"ANALYZE "+table+"(lookup_key)",
-				"ANALYZE "+table+"(lookup_key)",
+				analyze,
+				analyze,
 				"SELECT 1",
+				"1",
+			),
+			base(
+				"statistics_lookup_release_override",
+				table+".lookup_key stale statistics",
+				"ALTER TABLE "+table+
+					" ALTER COLUMN lookup_key RESET (n_distinct)",
+				analyze,
+				verifyNDistinct,
 				"1",
 			),
 		}, nil

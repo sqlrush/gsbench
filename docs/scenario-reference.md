@@ -29,12 +29,12 @@
 | 103 | CPU | `mixed_cpu` | TP 与 AP 争抢 CPU | 已实现 | A | 全部拓扑 | 101/102 按 80/20 并行 | 总 CPU、两类延迟和吞吐 | 同时停止两组、回滚 TP |
 | 201 | 内存 | `memory_workmem_sort` | 并发大排序占用执行内存 | 已实现 | A | 全部；按节点采样 | `work_mem` 大排序 | Sort、动态内存、是否未落盘 | `RESET work_mem`、关闭会话 |
 | 202 | 内存 | `memory_workmem_hash` | Hash 运算造成内存压力 | 已实现 | A | 全部；按节点采样 | 高 `work_mem` Hash Join/Aggregate | Hash 算子、动态内存 | 取消、RESET、关闭会话 |
-| 203 | 内存 | `memory_sharedbuffer_churn` | 工作集挤出共享缓存 | 已实现 | A | 全部拓扑 | 变化范围反复扫描 | hit rate、物理读、I/O 等待 | 停止扫描，缓存自然回稳 |
-| 204 | 内存 | `memory_plancache_growth` | 唯一计划使缓存增长 | 已实现 | A | 全部；GPC 依能力判定 | 长连接唯一 PREPARE | 缓存条目、CachedPlanSource、GPC 占用 | `DEALLOCATE ALL`、关闭会话 |
-| 205 | 内存 | `memory_session_context_growth` | cursor/Portal 使会话内存驻留 | 已实现 | A | 全部；会话内存视图依能力判定 | 长事务打开游标 | 目标会话 memory context | `CLOSE ALL; ROLLBACK`、关闭会话 |
+| 203 | 内存 | `memory_sharedbuffer_churn` | 工作集挤出共享缓存 | 已实现 | A | 全部拓扑 | 三张 benchmark 表以 `query_dop=1 EXPLAIN ANALYZE BUFFERS` 轮换 payload 全表顺序扫描 | 工作集/shared_buffers、顺序计划、语句级 shared read/hit | 停止扫描，缓存自然回稳 |
+| 204 | 内存 | `memory_plancache_growth` | 唯一计划使缓存增长 | 已实现 | A | 全部；GPC 启用时须支持会话隔离 | 每个长连接准确创建并执行 N 个唯一 PREPARE | 对象数、目标会话内存增量、计划缓存视图 | `DEALLOCATE ALL`、关闭会话 |
+| 205 | 内存 | `memory_session_context_growth` | cursor/Portal 使会话内存驻留 | 已实现 | A | 全部；会话内存视图依能力判定 | 每个长事务准确打开 N 个 cursor 并 FETCH | 对象数、目标会话 memory context 增量 | `CLOSE ALL; ROLLBACK`、关闭会话 |
 | 206 | 内存 | `memory_global_cache_pressure` | 目录/全局缓存受大量对象挤压 | 暂未实现 | A | 全部；缓存视图依能力判定 | 分批建表、索引并访问目录 | syscache/元数据内存 | 按 journal 逆序删除本 run 对象 |
-| 207 | 内存 | `memory_total_pressure` | 多类消费者叠加的固定组合负载 | 已实现 | A | 全部拓扑 | 固定四个受限 worker 组合 201/202/204/205 | 四种机制、操作数和错误 | 先关 cursor，再 deallocate/reset/断连 |
-| 208 | 内存 | `memory_retention` | 停止 SQL 后会话内存仍驻留 | 已实现 | A | 全部；会话内存视图依能力判定 | 204/205 后保持连接观察 | session context 释放而非 RSS 瞬降 | close/deallocate/rollback/断连 |
+| 207 | 内存 | `memory_total_pressure` | 多类消费者叠加的固定组合负载 | 已实现 | A | 全部拓扑；须有节点内存视图 | sessions 均分 Sort/Hash/Plan/Cursor，85% 动态内存硬停止 | 四 lane、逐节点动态/进程内存增量、最高节点百分比 | 取消算子、close/deallocate/rollback/断连 |
+| 208 | 内存 | `memory_retention` | 停止 SQL 后会话内存仍驻留 | 已实现 | A | 全部；须有会话内存视图 | Plan/Cursor 分配后停止新 SQL但保持 owned session | 静默操作增量 0、会话存活、可归因增量保留率 ≥80% | close/deallocate/rollback/断连 |
 | 209 | 内存 | `memory_oom_guarded` | 受控逼近数据库内存保护线 | 暂未实现 | B | 未来须专用测试环境、保护控制器和 journal | 当前不可运行；禁止手工 ramp | 无当前运行观测 | 仅 `gsbench status`；无当前 restore 动作 |
 | 301 | I/O 与网络 | `io_sequential_read` | 大范围读取使存储读压力上升 | 已实现 | A | 全部拓扑 | 变化范围顺序扫描 | blks_read、读吞吐、I/O wait | 取消扫描、关闭会话 |
 | 302 | I/O 与网络 | `io_random_read` | 随机点查提升随机读延迟 | 已实现 | A | 全部拓扑 | 大缓存集合外的主键点查 | IOPS、buffer miss、读延迟 | 停止点查 |
@@ -60,10 +60,10 @@
 | 504 | 锁与并发 | `lock_deadlock` | 两事务形成死锁环 | 已实现 | A | 全部拓扑 | 反向更新两行 | deadlock SQLSTATE + 等待环 | 两事务 ROLLBACK、断连 |
 | 505 | 锁与并发 | `lock_ddl_blocks_dml` | 未提交 DDL 阻塞 DML | 已实现 | A | 全部拓扑 | 未提交 ALTER 后 UPDATE | DML 等待 AX | 取消/回滚 DML，再回滚 DDL |
 | 506 | 锁与并发 | `lock_select_blocks_ddl` | 长 SELECT 事务阻塞 DDL | 已实现 | A | 全部拓扑 | BEGIN SELECT 后 ALTER | DDL 等待 AS | 取消 DDL，回滚双方，必要时删列 |
-| 507 | 锁与并发 | `lock_vacuum_blocks_ddl` | VACUUM 与 DDL 争锁 | 暂未实现 | A | 全部；需可靠 VACUUM holder | 运行 VACUUM 后发起 DDL | VACUUM 仍持锁且 DDL 等待 | 取消 DDL，等待/取消 VACUUM |
-| 508 | 锁与并发 | `lock_ddl_blocks_vacuum` | AX DDL 锁阻塞 VACUUM | 已实现 | A | 全部拓扑 | AX holder 后 VACUUM | VACUUM relation-lock waiter | 取消 VACUUM，再回滚 holder |
-| 509 | 锁与并发 | `lock_createindex_blocks_dml` | 普通建索引阻塞 DML | 已实现 | A | 全部拓扑 | CREATE INDEX 与 UPDATE | DML 等待 Share | 取消 DML，清理 run 索引 |
-| 510 | 锁与并发 | `lock_dml_blocks_createindex` | DML 阻塞建索引 | 已实现 | A | 全部拓扑 | 未提交 UPDATE 后 CREATE INDEX | 索引创建等待 DML | 取消建索引，回滚 DML，清理索引 |
+| 507 | 锁与并发 | `lock_vacuum_blocks_ddl` | 普通 VACUUM 阻塞 DDL | 已实现 | A | 全部；分布式需全局锁证据 | 小夹具 + 成本延迟 + 临时排队 gate | VACUUM 持 SUE，DDL 直接等待 AX | 取消 DDL/VACUUM 并断连；下次重建夹具 |
+| 508 | 锁与并发 | `lock_ddl_blocks_vacuum` | 真实未提交 DDL 阻塞 VACUUM | 已实现 | A | 全部拓扑 | ALTER holder 后普通 VACUUM | Og5 实际 AX→AS 关系打开等待；AX↔SUE 见 531 | 取消 VACUUM，再回滚 holder |
+| 509 | 锁与并发 | `lock_createindex_blocks_dml` | 未提交普通建索引阻塞 DML | 已实现 | A | 全部拓扑 | 事务内 CREATE INDEX 后 UPDATE | DML RowExclusive 直接等待 Share | 回滚 DML，再回滚索引事务 |
+| 510 | 锁与并发 | `lock_dml_blocks_createindex` | DML 阻塞建索引 | 已实现 | A | 全部拓扑 | 未提交 UPDATE 后唯一名 CREATE INDEX | 每个 Share 请求直接等待 DML | 回滚索引事务，再回滚 DML |
 | 511 | 锁与并发 | `lock_distributed_ddl_global` | 多 CN DDL 竞争全局锁 | 暂未实现 | A | 分布式 + global lock views | 多 CN CREATE INDEX | LockMgrLock、全局 blocker/waiter | 删除 journal 中已建 run 索引 |
 | 512 | 锁与并发 | `lock_distributed_txn_chain` | 跨分片事务形成全局等待链 | 暂未实现 | A | 分布式 + global lock views | 两分片 UPDATE 链 | 合并 CN/DN 等待关系 | 从叶取消，回滚全部事务 |
 | 520 | 锁与并发 | `lockmode_accessshare_accessexclusive` | AS 阻塞 AX | 已实现 | A | 全部拓扑 | AS holder、AX waiter | waiter 未授予且 mode/对象匹配 | 取消 waiter，回滚 waiter/holder |
@@ -88,7 +88,7 @@
 | 539 | 锁与并发 | `lockmode_exclusive_accessexclusive` | X 阻塞 AX | 已实现 | A | 全部拓扑 | X holder、AX waiter | waiter 未授予且 mode/对象匹配 | 取消 waiter，回滚 waiter/holder |
 | 540 | 锁与并发 | `lockmode_accessexclusive_self` | AX 阻塞 AX | 已实现 | A | 全部拓扑 | AX holder、AX waiter | waiter 未授予且 mode/对象匹配 | 取消 waiter，回滚 waiter/holder |
 | 601 | 执行计划 | `planchange_stats_target` | 低统计目标导致估算/计划跳变 | 已实现 | A | 全部；方言能力依判定 | 降 stats target 后 ANALYZE | plan identity、耗时、结果 fingerprint | 固定恢复 `STATISTICS -1` 并 ANALYZE |
-| 602 | 执行计划 | `planchange_index_unusable` | 索引不可用导致路径退化 | 已实现 | A | 支持 UNUSABLE/REBUILD 的环境 | ALTER INDEX UNUSABLE | 目标索引消失、计划/耗时变化 | REBUILD 并验证正常状态 |
+| 602 | 执行计划 | `planchange_stats_lookup` | 唯一点查统计基数失真导致路径退化 | 已实现 | A | 支持列级 n_distinct 选项 | SET n_distinct=1、ANALYZE、RESET override | `pg_stats.n_distinct=1`、计划/耗时变化 | 仅 ANALYZE；中断残留 override 时先 RESET |
 | 603 | 执行计划 | `planchange_stats_ndistinct` | 唯一值估算失真导致跳变 | 已实现 | A | 全部；统计选项依能力判定 | 设 target 和 `n_distinct=1` | 估算/计划、耗时、同结果集 | RESET 选项、固定 `STATISTICS -1`、ANALYZE |
 | 604 | 执行计划 | `planchange_stats_extended` | 缺失扩展统计导致选择率误判 | 已实现 | A | 扩展统计方言依能力判定 | DELETE STATISTICS 后 ANALYZE | 联接计划、估算、耗时 | ADD STATISTICS 后 ANALYZE |
 | 605 | 执行计划 | `planchange_index_drop` | 删除基准索引使访问路径跳变 | 已实现 | A | 全部拓扑 | DROP 受信基准索引 | plan identity、slowdown、同结果 | 从基准定义 CREATE INDEX |
@@ -135,11 +135,11 @@ ramp，取消 tagged SQL；TP 的未提交事务回滚，已提交 benchmark 余
 
 - **201**：`SET work_mem='128MB'; SELECT id,group_id,sort_key,payload FROM <S>.sort_data WHERE id BETWEEN $1 AND $2 ORDER BY payload,sort_key DESC,id;` → `sort_data` → Sort/执行内存增长，目标为内存排序时还须证明未完全落盘 → `RESET work_mem`。
 - **202**：高 `work_mem` 的 `sort_data` 自关联 Hash Join/Hash Aggregate → Hash 算子和动态内存连续增长 → 取消、`RESET work_mem`、断连。
-- **203**：变化的 `SELECT sum(amount),count(payload) FROM <S>.fact_sales WHERE id BETWEEN $1 AND $2` → 工作集大于 shared buffer，hit rate 降、物理读/I/O wait 升 → 停扫描；不得修改 `shared_buffers`、清缓存或重启。
+- **203**：在 session 内固定 `query_dop=1`，以 `EXPLAIN (ANALYZE, BUFFERS)` 轮换执行三张大表的 payload 全表聚合 → 工作集大于 shared buffers，并从每条完成语句的顶层 Buffers 直接取得 shared read/hit；至少一次完整扫描且 shared read 为正才成功 → 停扫描；不得修改 `shared_buffers`、清缓存或重启。
 - **204**：每个 worker 使用自己的 slot 名称 `gsbench_pc_<RUN>_<WORKER>_<SLOT>`，执行双参数 `PREPARE ...(bigint,bigint) AS SELECT sum(amount) FROM <S>.fact_sales WHERE customer_id=$1 AND id>=$2`。每 worker 只保留 512 个 slot；超过后先 `DEALLOCATE` 该 slot 再重建 → plan cache/GPC 条目增长 → `DEALLOCATE ALL` 后断连，不清全局其他会话缓存。
 - **205**：`BEGIN; DECLARE gsbench_cur_<N> NO SCROLL CURSOR FOR SELECT id,payload FROM <S>.fact_sales WHERE mod(id,97)=<N>; FETCH 1 FROM gsbench_cur_<N>;` → 目标 session context 增长 → `CLOSE ALL; ROLLBACK` 后断连。
 - **206（暂未实现）**：前置为可观测 catalog/global cache；计划在 `<S>` 分批 `CREATE TABLE gcache_<RUN>_<N>`、`CREATE INDEX` 并查 `pg_class/pg_attribute` → 元数据缓存增长 → journal 逆序 `DROP TABLE <S>.gcache_<RUN>_<N> CASCADE`，仅匹配本 run。
-- **207**：当前实现只组合 201/202/204/205 四个子 workload，并把总 worker 数固定为四个受限 worker；控制器不采样物理内存，不能用于“受控逼近保护阈值”的承诺 → 验证四种机制、操作数与执行错误 → 先关闭 cursor/事务，再 `DEALLOCATE ALL`、`RESET work_mem`、断连。
+- **207**：`sessions` 按 Sort、Hash、Plan、Cursor 顺序分配，至少各一条 lane；Sort/Hash 复用 201/202 的非落盘校准，Plan/Cursor 精确持有配置对象数。分配前后采节点动态/进程内存，任一节点达到 `max_dynamic_memory` 的 85% 即拒绝继续作为成功结果 → 验证四条 lane、对象数、节点内存增长、会话数和零错误 → 先关闭 cursor/事务，再 `DEALLOCATE ALL`、`RESET work_mem`、断连。
 - **208**：先运行 204/205，停止新 SQL 但保持连接观察窗口 → session memory 持续驻留；这不证明内核泄漏 → `CLOSE ALL; DEALLOCATE ALL; ROLLBACK`、断连，以 memory context 释放为恢复证据。
 - **209（暂未实现，B）**：目录语义是专用实例中受控逼近数据库内存保护线；当前没有保护控制器或 journal，因此不可运行，禁止手工 ramp。未来实现必须把数据库拒绝分配或可验证保护阈值作为证据，绝不以 OS OOM Killer 为目标，并在控制连接可用时由 journal 化的取消/断连路径恢复；当前仅可查 status。
 
@@ -184,19 +184,20 @@ journal 动作。**共同停止/恢复 →** 先取消 active，
 
 **共同前置 →** 至少两个独立连接，客户端持有事务，context/query/总 duration 三层超时；
 本地用 `pg_locks`/`pg_stat_activity`，分布式合并 `DBE_PERF.GLOBAL_LOCKS` 与全局线程等待
-并保留 `node_name`。**共同停止/恢复 →** 永远先取消 waiter，再 `ROLLBACK` waiter，最后
-`ROLLBACK` holder；验证 run 的活动会话和等待锁为零。
+并保留 `node_name`。**正常停止/恢复 →** 永远先取消 waiter，再 `ROLLBACK` waiter，最后
+`ROLLBACK` holder；验证 run 的活动会话和等待锁为零。**Ctrl+C →** 已优化锁场景跳过同步
+Stop，立即返回并关闭所有 tagged 连接；所有 DDL/DML 都未提交，数据库断连即回滚。
 
 - **501**：事务 1 更新 `lock_targets.id=1`；事务 N 先更新 N 再更新 N-1 → 实际 blocker/waiter 图、链深、等待时间 → 从叶到根取消并回滚。
 - **502**：A `BEGIN; LOCK TABLE <S>.lock_table_targets IN ACCESS EXCLUSIVE MODE;`，B `BEGIN; SELECT count(*) ...` → AS waiter 被 AX 阻塞 → 按共同恢复。
-- **503**：A `BEGIN; UPDATE <S>.lock_ddl_targets ... WHERE id=1;`，B `ALTER TABLE ... ADD COLUMN ddl_<RUN> integer` → DDL 确实进入等待才成功 → 取消 B；若意外完成，journal `DROP COLUMN ddl_<RUN>`，再回滚 A。
-- **504**：A 锁 id 100，B 锁 101，A 请求 101，B 请求 100 → 必须得到 deadlock SQLSTATE 和等待环 → 两边 `ROLLBACK`；不依赖不受支持的 `gs_fault_inject`。
+- **503**：A `BEGIN; UPDATE <S>.lock_ddl_targets ... WHERE id=1;`；第一个 B 直接执行 `ALTER TABLE ... ADD COLUMN ddl_<RUN> integer`，后续同表 B 先请求 ALTER 所需的 AX 再执行唯一 ALTER → 每个 B 的 AX 都直接等待 A 才成功 → 取消 B，再回滚 A。
+- **504**：`sessions` 必须为 2–10 的偶数，每两个会话使用私有的两行；先证明 A→B，再发起 B→A → 每一对必须得到双向 `transactionid` 等待环和恰好一个 SQLSTATE `40P01` victim → 全部回滚；`duration` 是检测上限，全部证明后提前结束。
 - **505**：A 在事务内 `ALTER TABLE ... ADD COLUMN ddl_<RUN>`，B 更新该表 → DML 等待 AX → 取消/回滚 B，再回滚 A 并查列不存在。
-- **506**：A `BEGIN; SELECT count(*) FROM <S>.lock_ddl_targets;`，B ADD COLUMN → DDL 等待 AS → 取消 B、回滚双方；若列存在由 journal 删除。
-- **507（暂未实现）**：死元组后启动普通 `VACUUM <S>.vacuum_targets`，确认它仍持 SUE 再发 ADD COLUMN；短非事务 VACUUM 无法可靠证明 holder，故工厂刻意延后 → VACUUM 运行中且 DDL 等待 → 取消 DDL，等待或取消 VACUUM，必要时删已建列。
-- **508**：A `BEGIN; LOCK TABLE <S>.vacuum_targets IN ACCESS EXCLUSIVE MODE;`，B `VACUUM <S>.vacuum_targets` → VACUUM relation lock waiter → 取消 VACUUM、回滚 A。
-- **509**：普通 `CREATE INDEX lock_ci_<RUN>_idx ON <S>.vacuum_targets(version,id)` 与 UPDATE 并行（不用并发建索引）→ DML RowExclusive 等待 Share → 取消 DML，等/取消 CREATE，删除已建 run 索引。
-- **510**：A 未提交 UPDATE，B CREATE INDEX → 创建索引明确等待 A → 取消 B、回滚 A、删除可能已建的 run 索引。
+- **506**：A `BEGIN; SELECT count(*) FROM <S>.lock_ddl_targets;`；第一个 B 直接 ADD COLUMN，后续同表 B 先请求 ALTER 所需的 AX 再执行唯一 ALTER → 每个 B 的 AX 等待 A 的 AS → 取消 B、回滚双方。
+- **507**：每次 Prepare 在一个事务中重建固定 512 行宽表 `vacuum_hold_targets` 并做两轮 UPDATE；临时 Share gate 允许普通 VACUUM 的关系打开 AS 通过、再把设置了 session-local `vacuum_cost_delay=100`、`vacuum_cost_limit=1` 的真实普通 VACUUM 卡在 SUE，随后让唯一列名的 DDL 排队。gate 释放后丢弃全部旧证据，只接受 VACUUM 已获 SUE 且每个 DDL 的 AX 直接等待 VACUUM；VACUUM 在 `duration` 前完成即失败。Ctrl+C 不清表，下次运行无条件重建。
+- **508**：A 在显式事务中执行真实 `ALTER TABLE ... ADD COLUMN` 并保持 AX，B 执行普通 `VACUUM` → Og5 上 VACUUM 在关系打开阶段的 AS 直接等待 A，尚未到后续 SUE 请求；抽象 AX↔SUE 冲突由 531 覆盖 → 取消 VACUUM、回滚 A，列随事务消失。
+- **509**：A 在显式事务中完成普通 CREATE INDEX 但不提交，以 Share 阻塞多个 UPDATE 的 RowExclusive → 每个 DML 必须直接等待 A → 先取消/回滚 waiter，再回滚 A，索引随事务消失。
+- **510**：A 未提交 UPDATE 持 RowExclusive，多个显式事务用唯一索引名执行 CREATE INDEX 请求 Share → 每个索引创建直接等待 A → 取消/回滚 waiter，再回滚 A，所有未提交索引消失。
 - **511（暂未实现）**：仅分布式 + global lock views；多 CN 在 `ddl_global_<N>` 上 `CREATE INDEX ddl_global_<RUN>_<N>_idx ...` → `LockMgrLock` 和全局 blocker/waiter → 仅删除 journal 记录的成功索引。
 - **512（暂未实现）**：仅分布式 + global lock views；每事务按两行不同 DN 执行 `BEGIN; UPDATE <S>.dist_lock_targets ...; UPDATE ...;`，数据准备先证实分片映射 → 合并 CN/DN 等待链 → 从叶取消、回滚全部 tagged 跨分片事务。
 
@@ -226,7 +227,7 @@ stream、DN 列表和 remote SQL。注意当前 601/603 的恢复不是捕获原
 降级，不能成功。
 
 - **601**：`ALTER TABLE <S>.plan_data ALTER COLUMN stats_target_key SET STATISTICS 1; ANALYZE <S>.plan_data(stats_target_key);` → 基线/变更后计划和耗时 → 当前逆向固定为 `SET STATISTICS -1` 后 ANALYZE；它恢复默认值，不是捕获的原 `attstattarget`。
-- **602**：`ALTER INDEX <S>.plan_index_unusable_idx UNUSABLE` → 目标索引路径消失和同结果集的性能跳变 → `ALTER INDEX ... REBUILD`，验证正常索引状态；不更新 `pg_index`。
+- **602**：对 `lookup_key` 执行 `SET (n_distinct=1)`、ANALYZE、`RESET (n_distinct)`，在没有持久 override 的情况下留下 `pg_stats.n_distinct=1` 的过期统计信息 → 唯一点查由索引路径退化并保持相同结果 → 手工 ANALYZE 重新采集真实统计信息；仅当 fault 中断残留 override 时先 RESET。
 - **603**：对 `stats_ndistinct_key` 设统计目标 1、`SET (n_distinct=1)`、ANALYZE → 估算/计划跳变 → `RESET (n_distinct)`、固定 `SET STATISTICS -1`、ANALYZE；同样不捕获原统计目标。
 - **604**：`ALTER TABLE <S>.plan_data DELETE STATISTICS ((stats_corr_a,stats_corr_b)); ANALYZE ...` → 相关列选择率与联接计划变化 → `ADD STATISTICS`、ANALYZE（方言验证 SQL 由能力适配器选定）。
 - **605**：`DROP INDEX <S>.plan_index_drop_idx` → baseline SQL 不再走基准索引 → 从受信的 journal 基准定义 `CREATE INDEX plan_index_drop_idx ON <S>.plan_data(index_drop_key)`。

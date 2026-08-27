@@ -40,6 +40,14 @@ type LockDefinition struct {
 	RequestedSessions   int
 	RequestedChainDepth int
 	BranchLengths       []int
+	DeadlockPairs       []LockDeadlockPair
+}
+
+type LockDeadlockPair struct {
+	FirstTag  string
+	SecondTag string
+	FirstSQL  []string
+	SecondSQL []string
 }
 
 type LockEvidence struct {
@@ -67,6 +75,32 @@ type lockWaiterSession struct {
 	executor lockSQLExecutor
 }
 
+type deadlockPairOutcome struct {
+	FirstErr  error
+	SecondErr error
+}
+
+type lockDeadlockTx interface {
+	lockRollback
+	lockSQLExecutor
+}
+
+type lockDeadlockSession struct {
+	tag  string
+	conn lockClose
+	tx   lockDeadlockTx
+}
+
+type lockDeadlockPairState struct {
+	definition LockDeadlockPair
+	first      *lockDeadlockSession
+	second     *lockDeadlockSession
+	firstErr   error
+	secondErr  error
+	firstDone  bool
+	secondDone bool
+}
+
 // LockEngine owns exactly the tagged sessions it opens. The stop path is kept
 // intentionally small and ordered so a waiter never keeps a blocker alive.
 type LockEngine struct {
@@ -85,6 +119,13 @@ type LockEngine struct {
 		*Runtime,
 		LockWaiterRole,
 	) (*lockWaiterSession, error)
+	openDeadlockSession func(
+		context.Context,
+		*Runtime,
+		string,
+	) (*lockDeadlockSession, error)
+	deadlockStates []*lockDeadlockPairState
+	deadlockWG     sync.WaitGroup
 
 	cancelHolder func()
 	cancelWaiter func()
@@ -106,6 +147,9 @@ func (e *LockEngine) Prepare(ctx context.Context, rt *Runtime) error {
 		return fmt.Errorf("lock runtime database is unavailable")
 	}
 	e.runtime = rt
+	if len(e.definition.DeadlockPairs) > 0 {
+		return e.prepareConfiguredDeadlocks(ctx, rt)
+	}
 	if e.definition.HolderTag == "" {
 		e.definition.HolderTag = "blocker"
 	}
@@ -144,6 +188,68 @@ func (e *LockEngine) Prepare(ctx context.Context, rt *Runtime) error {
 	return nil
 }
 
+func openLockDeadlockSession(
+	ctx context.Context,
+	rt *Runtime,
+	scenario, tag string,
+) (*lockDeadlockSession, error) {
+	if rt == nil || rt.Database == nil {
+		return nil, fmt.Errorf("lock runtime database is unavailable")
+	}
+	conn, err := rt.Database.OpenTagged(ctx, rt.RunID, scenario, tag)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := conn.Conn.BeginTx(ctx, nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &lockDeadlockSession{tag: tag, conn: conn, tx: tx}, nil
+}
+
+func (e *LockEngine) prepareConfiguredDeadlocks(
+	ctx context.Context,
+	rt *Runtime,
+) error {
+	opener := e.openDeadlockSession
+	if opener == nil {
+		opener = func(
+			openCtx context.Context,
+			runtime *Runtime,
+			tag string,
+		) (*lockDeadlockSession, error) {
+			return openLockDeadlockSession(
+				openCtx,
+				runtime,
+				e.definition.Name,
+				tag,
+			)
+		}
+	}
+	for _, pair := range e.definition.DeadlockPairs {
+		state := &lockDeadlockPairState{definition: pair}
+		first, err := opener(ctx, rt, pair.FirstTag)
+		if err != nil {
+			return fmt.Errorf("deadlock %s open: %w", pair.FirstTag, err)
+		}
+		state.first = first
+		e.deadlockStates = append(e.deadlockStates, state)
+		if err := executeLockSQL(ctx, first.tx, pair.FirstSQL[:1]); err != nil {
+			return fmt.Errorf("deadlock %s prime: %w", pair.FirstTag, err)
+		}
+		second, err := opener(ctx, rt, pair.SecondTag)
+		if err != nil {
+			return fmt.Errorf("deadlock %s open: %w", pair.SecondTag, err)
+		}
+		state.second = second
+		if err := executeLockSQL(ctx, second.tx, pair.SecondSQL[:1]); err != nil {
+			return fmt.Errorf("deadlock %s prime: %w", pair.SecondTag, err)
+		}
+	}
+	return nil
+}
+
 func firstLockSQLCount(definition LockDefinition) int {
 	if definition.Deadlock && len(definition.HolderSQL) > 1 {
 		return 1
@@ -165,6 +271,9 @@ func executeLockSQL(
 }
 
 func (e *LockEngine) Ramp(ctx context.Context, rt *Runtime) error {
+	if len(e.definition.DeadlockPairs) > 0 {
+		return e.rampConfiguredDeadlocks(ctx, rt)
+	}
 	if len(e.definition.Waiters) > 0 {
 		return e.rampConfiguredWaiters(ctx, rt)
 	}
@@ -175,6 +284,179 @@ func (e *LockEngine) Ramp(ctx context.Context, rt *Runtime) error {
 		return e.rampRowChain(ctx, rt)
 	}
 	return e.rampWaiter(ctx, rt)
+}
+
+func (e *LockEngine) rampConfiguredDeadlocks(
+	ctx context.Context,
+	rt *Runtime,
+) error {
+	duration := time.Duration(0)
+	if rt != nil {
+		duration = rt.Config.Run.Duration
+	}
+	var deadlockCtx context.Context
+	var cancel context.CancelFunc
+	if duration > 0 {
+		deadlockCtx, cancel = context.WithTimeout(ctx, duration)
+	} else {
+		deadlockCtx, cancel = context.WithCancel(ctx)
+	}
+	e.cancelWaiter = cancel
+	for _, state := range e.deadlockStates {
+		state := state
+		e.deadlockWG.Add(1)
+		go func() {
+			defer e.deadlockWG.Done()
+			err := executeLockSQL(
+				deadlockCtx,
+				state.first.tx,
+				state.definition.FirstSQL[1:],
+			)
+			e.mu.Lock()
+			state.firstErr = err
+			state.firstDone = true
+			e.mu.Unlock()
+		}()
+	}
+	for {
+		if err := e.captureEvidence(deadlockCtx, rt); err != nil {
+			return fmt.Errorf("capture first deadlock edges: %w", err)
+		}
+		e.mu.Lock()
+		evidence := append([]LockEvidence(nil), e.evidence...)
+		e.mu.Unlock()
+		ready := true
+		for _, pair := range e.definition.DeadlockPairs {
+			if !hasDeadlockWaitEdge(
+				e.definition,
+				evidence,
+				pair.SecondTag,
+				pair.FirstTag,
+			) {
+				ready = false
+				break
+			}
+		}
+		if ready {
+			break
+		}
+		select {
+		case <-deadlockCtx.Done():
+			return configuredDeadlockContextError(
+				ctx,
+				deadlockCtx,
+				"first wait edges",
+			)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	for _, state := range e.deadlockStates {
+		state := state
+		e.deadlockWG.Add(1)
+		go func() {
+			defer e.deadlockWG.Done()
+			err := executeLockSQL(
+				deadlockCtx,
+				state.second.tx,
+				state.definition.SecondSQL[1:],
+			)
+			e.mu.Lock()
+			state.secondErr = err
+			state.secondDone = true
+			e.mu.Unlock()
+		}()
+	}
+	for {
+		if err := e.captureEvidence(deadlockCtx, rt); err != nil &&
+			!errors.Is(err, context.Canceled) &&
+			!errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("capture deadlock cycles: %w", err)
+		}
+		e.mu.Lock()
+		evidence := append([]LockEvidence(nil), e.evidence...)
+		outcomes := e.deadlockOutcomesLocked()
+		finished := e.deadlockFinishedLocked()
+		e.mu.Unlock()
+		result := verifyConfiguredDeadlocks(
+			e.definition,
+			evidence,
+			outcomes,
+		)
+		if finished {
+			if result.Outcome == OutcomeSuccess {
+				return nil
+			}
+			return fmt.Errorf("%s", result.Message)
+		}
+		select {
+		case <-deadlockCtx.Done():
+			return configuredDeadlockContextError(
+				ctx,
+				deadlockCtx,
+				"two-edge cycles and typed victims",
+			)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func configuredDeadlockContextError(
+	parent context.Context,
+	deadlock context.Context,
+	proof string,
+) error {
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if errors.Is(deadlock.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf(
+			"deadlock duration elapsed before proving every pair's %s",
+			proof,
+		)
+	}
+	return deadlock.Err()
+}
+
+func hasDeadlockWaitEdge(
+	definition LockDefinition,
+	evidence []LockEvidence,
+	blocker, waiter string,
+) bool {
+	for _, item := range evidence {
+		if !item.Granted &&
+			item.Object == definition.Object &&
+			item.LockType == "transactionid" &&
+			lockModeMatches(item.HolderMode, definition.HolderMode) &&
+			lockModeMatches(item.WaiterMode, definition.WaiterMode) &&
+			lockRoleMatches(item.BlockerTag, blocker) &&
+			lockRoleMatches(item.WaiterTag, waiter) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *LockEngine) deadlockOutcomesLocked() []deadlockPairOutcome {
+	outcomes := make([]deadlockPairOutcome, len(e.deadlockStates))
+	for index, state := range e.deadlockStates {
+		outcomes[index] = deadlockPairOutcome{
+			FirstErr:  state.firstErr,
+			SecondErr: state.secondErr,
+		}
+	}
+	return outcomes
+}
+
+func (e *LockEngine) deadlockFinishedLocked() bool {
+	if len(e.deadlockStates) == 0 {
+		return false
+	}
+	for _, state := range e.deadlockStates {
+		if !state.firstDone || !state.secondDone {
+			return false
+		}
+	}
+	return true
 }
 
 func openConfiguredLockWaiter(
@@ -443,6 +725,17 @@ func (e *LockEngine) Hold(ctx context.Context, rt *Runtime) error {
 
 func (e *LockEngine) Verify(ctx context.Context, rt *Runtime) (Result, error) {
 	if e.definition.Deadlock {
+		if len(e.definition.DeadlockPairs) > 0 {
+			e.mu.Lock()
+			evidence := append([]LockEvidence(nil), e.evidence...)
+			outcomes := e.deadlockOutcomesLocked()
+			e.mu.Unlock()
+			return verifyConfiguredDeadlocks(
+				e.definition,
+				evidence,
+				outcomes,
+			), nil
+		}
 		return e.verifyDeadlock(ctx, rt), nil
 	}
 	e.mu.Lock()
@@ -452,6 +745,17 @@ func (e *LockEngine) Verify(ctx context.Context, rt *Runtime) (Result, error) {
 }
 
 func (e *LockEngine) RuntimeEvidence() []Evidence {
+	if len(e.definition.DeadlockPairs) > 0 {
+		e.mu.Lock()
+		evidence := append([]LockEvidence(nil), e.evidence...)
+		outcomes := e.deadlockOutcomesLocked()
+		e.mu.Unlock()
+		return verifyConfiguredDeadlocks(
+			e.definition,
+			evidence,
+			outcomes,
+		).Evidence
+	}
 	e.mu.Lock()
 	evidence := append([]LockEvidence(nil), e.evidence...)
 	e.mu.Unlock()
@@ -480,7 +784,13 @@ func (e *LockEngine) verifyDeadlock(ctx context.Context, rt *Runtime) Result {
 	}
 }
 
-func (e *LockEngine) Stop(_ context.Context, _ *Runtime) error {
+func (e *LockEngine) Stop(ctx context.Context, rt *Runtime) error {
+	if len(e.deadlockStates) > 0 {
+		return errors.Join(
+			e.stopConfiguredDeadlocks(),
+			verifyClosedLockSessions(ctx, rt),
+		)
+	}
 	if e.cancelWaiter != nil {
 		e.cancelWaiter()
 	}
@@ -517,6 +827,35 @@ func (e *LockEngine) Stop(_ context.Context, _ *Runtime) error {
 	if e.holderConn != nil {
 		errs = append(errs, e.holderConn.Close())
 	}
+	return errors.Join(
+		errors.Join(errs...),
+		verifyClosedLockSessions(ctx, rt),
+	)
+}
+
+func (e *LockEngine) stopConfiguredDeadlocks() error {
+	if e.cancelWaiter != nil {
+		e.cancelWaiter()
+	}
+	e.deadlockWG.Wait()
+	var errs []error
+	for index := len(e.deadlockStates) - 1; index >= 0; index-- {
+		state := e.deadlockStates[index]
+		for _, session := range []*lockDeadlockSession{
+			state.second,
+			state.first,
+		} {
+			if session == nil {
+				continue
+			}
+			if session.tx != nil {
+				errs = append(errs, rollbackLock(session.tx))
+			}
+			if session.conn != nil {
+				errs = append(errs, session.conn.Close())
+			}
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -545,6 +884,24 @@ func (e *LockEngine) Restore(ctx context.Context, rt *Runtime) error {
 	}
 	if sessions != 0 || locks != 0 {
 		return fmt.Errorf("owned lock sessions remain: sessions=%d locks=%d", sessions, locks)
+	}
+	return nil
+}
+
+func verifyClosedLockSessions(ctx context.Context, rt *Runtime) error {
+	if rt == nil || rt.Database == nil || rt.Database.pool == nil {
+		return nil
+	}
+	sessions, locks, err := rt.Database.TaggedSessionState(ctx, rt.RunID)
+	if err != nil {
+		return fmt.Errorf("verify closed lock sessions: %w", err)
+	}
+	if sessions != 0 || locks != 0 {
+		return fmt.Errorf(
+			"owned lock sessions remain after Stop: sessions=%d locks=%d",
+			sessions,
+			locks,
+		)
 	}
 	return nil
 }
@@ -679,22 +1036,15 @@ func isExpectedLockEvidence(definition LockDefinition, item LockEvidence) bool {
 	if item.Granted || item.Object != definition.Object {
 		return false
 	}
-	if len(definition.Waiters) > 0 && definition.Code == 503 {
-		if item.LockType != "relation" {
-			return false
-		}
-		for _, waiter := range definition.Waiters {
-			if lockRoleMatches(item.WaiterTag, waiter.Tag) {
-				return true
-			}
-		}
-		return false
-	}
 	if !lockModeMatches(item.HolderMode, definition.HolderMode) ||
 		!lockModeMatches(item.WaiterMode, definition.WaiterMode) {
 		return false
 	}
 	if len(definition.Waiters) > 0 {
+		if definition.ExpectedKind != "row_chain" &&
+			item.LockType != "relation" {
+			return false
+		}
 		if definition.ExpectedKind == "row_chain" {
 			if item.LockType != "transactionid" {
 				return false
@@ -792,7 +1142,9 @@ func scanLockEvidenceRows(rows *sql.Rows, definition LockDefinition) ([]LockEvid
 			BlockerTag: blockerTag.String,
 			WaiterTag:  waiterTag.String,
 		}
-		if definition.ExpectedKind == "row_chain" && item.LockType == "transactionid" {
+		if (definition.ExpectedKind == "row_chain" ||
+			definition.ExpectedKind == "deadlock") &&
+			item.LockType == "transactionid" {
 			item.Object = definition.Object
 		}
 		item.WaitAge = time.Duration(waitAgeSeconds * float64(time.Second))
@@ -859,19 +1211,12 @@ func verifyConfiguredLock(
 		if item.Granted || item.Object != definition.Object {
 			continue
 		}
-		if definition.Code == 503 {
-			if item.LockType != "relation" {
-				continue
-			}
-			for _, waiter := range definition.Waiters {
-				if lockRoleMatches(item.WaiterTag, waiter.Tag) {
-					matchedWaiters[waiter.Tag] = true
-				}
-			}
-			continue
-		}
 		if !lockModeMatches(item.HolderMode, definition.HolderMode) ||
 			!lockModeMatches(item.WaiterMode, definition.WaiterMode) {
+			continue
+		}
+		if definition.ExpectedKind != "row_chain" &&
+			item.LockType != "relation" {
 			continue
 		}
 		if definition.ExpectedKind == "row_chain" {
@@ -1020,6 +1365,72 @@ func verifyDeadlock(definition LockDefinition, evidence []LockEvidence, err erro
 	}
 	result.Evidence = []Evidence{{Metric: "deadlock_cycle", Target: 2, Actual: 0, Available: false}}
 	return result
+}
+
+func verifyConfiguredDeadlocks(
+	definition LockDefinition,
+	evidence []LockEvidence,
+	outcomes []deadlockPairOutcome,
+) Result {
+	result := Result{
+		ScenarioCode: definition.Code,
+		Scenario:     definition.Name,
+		Outcome:      OutcomeFailed,
+		Message:      "every deadlock pair requires a two-edge cycle and exactly one SQLSTATE 40P01 victim",
+	}
+	pairCount := len(definition.DeadlockPairs)
+	provedPairs := 0
+	victims := 0
+	for index, pair := range definition.DeadlockPairs {
+		if index >= len(outcomes) {
+			continue
+		}
+		victimCount := 0
+		if hasDeadlockError(outcomes[index].FirstErr) {
+			victimCount++
+		}
+		if hasDeadlockError(outcomes[index].SecondErr) {
+			victimCount++
+		}
+		victims += victimCount
+		if victimCount == 1 && hasDeadlockTwoEdgeCycle(
+			definition,
+			evidence,
+			pair.FirstTag,
+			pair.SecondTag,
+		) {
+			provedPairs++
+		}
+	}
+	result.Evidence = []Evidence{
+		{
+			Metric: "deadlock_pairs", Target: float64(pairCount),
+			Actual: float64(provedPairs), Available: provedPairs == pairCount,
+		},
+		{
+			Metric: "deadlock_victims", Target: float64(pairCount),
+			Actual: float64(victims), Available: victims == pairCount,
+		},
+		{
+			Metric: "lock_sessions",
+			Target: float64(definition.RequestedSessions),
+			Actual: float64(pairCount * 2), Available: pairCount > 0,
+		},
+	}
+	if pairCount > 0 && provedPairs == pairCount && victims == pairCount {
+		result.Outcome = OutcomeSuccess
+		result.Message = "every configured deadlock pair produced one typed victim and a two-edge cycle"
+	}
+	return result
+}
+
+func hasDeadlockTwoEdgeCycle(
+	definition LockDefinition,
+	evidence []LockEvidence,
+	first, second string,
+) bool {
+	return hasDeadlockWaitEdge(definition, evidence, first, second) &&
+		hasDeadlockWaitEdge(definition, evidence, second, first)
 }
 
 func hasTwoEdgeCycle(evidence []LockEvidence, first, second string) bool {

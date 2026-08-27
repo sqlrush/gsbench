@@ -17,6 +17,8 @@ type planFaultCatalogFake struct {
 	usableErr     error
 	options       string
 	optionsErr    error
+	nDistinct     float64
+	nDistinctErr  error
 	queries       []string
 	args          [][]any
 }
@@ -57,6 +59,12 @@ func (d *planFaultCatalogFake) ScanReadOnly(
 			return d.optionsErr
 		}
 		*(dest[0].(*string)) = d.options
+		return nil
+	case strings.Contains(query, "FROM pg_stats"):
+		if d.nDistinctErr != nil {
+			return d.nDistinctErr
+		}
+		*(dest[0].(*float64)) = d.nDistinct
 		return nil
 	default:
 		return errors.New("unexpected catalog query")
@@ -147,25 +155,35 @@ func TestInspectPlanFaultState601UsesOnlyLiveIndexStructure(t *testing.T) {
 	}
 }
 
-func TestInspectPlanFaultState602UsesOnlyLookupColumnOptions(t *testing.T) {
+func TestInspectPlanFaultState602UsesStoredCardinalityAfterOverrideRelease(t *testing.T) {
 	tests := []struct {
-		name       string
-		options    string
-		optionsErr error
-		want       PlanFaultLiveState
+		name         string
+		options      string
+		optionsErr   error
+		nDistinct    float64
+		nDistinctErr error
+		want         PlanFaultLiveState
+		wantReset    bool
 	}{
-		{name: "default", options: "", want: PlanFaultRestored},
-		{name: "unrelated option", options: "compression=middle", want: PlanFaultRestored},
-		{name: "fault present", options: "n_distinct=1", want: PlanFaultPresent},
-		{name: "fault present among options", options: "compression=middle,n_distinct=1", want: PlanFaultPresent},
-		{name: "different override", options: "n_distinct=0.25", want: PlanFaultDrifted},
+		{name: "default", nDistinct: -1, want: PlanFaultRestored},
+		{name: "unrelated option", options: "compression=middle", nDistinct: -1, want: PlanFaultRestored},
+		{name: "stale fault statistics", nDistinct: 1, want: PlanFaultPresent},
+		{name: "missing statistics", nDistinctErr: sql.ErrNoRows, want: PlanFaultPresent},
+		{name: "override cleanup required", options: "n_distinct=1", want: PlanFaultPresent, wantReset: true},
+		{name: "override cleanup among options", options: "compression=middle,n_distinct=1", want: PlanFaultPresent, wantReset: true},
+		{name: "different override", options: "n_distinct=0.25", want: PlanFaultDrifted, wantReset: true},
+		{name: "unexpected stored cardinality", nDistinct: 25, want: PlanFaultDrifted},
 		{name: "missing column", optionsErr: sql.ErrNoRows, want: PlanFaultUnavailable},
 		{name: "catalog unavailable", optionsErr: errors.New("catalog unavailable"), want: PlanFaultUnavailable},
+		{name: "statistics unavailable", nDistinctErr: errors.New("statistics unavailable"), want: PlanFaultUnavailable},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db := &planFaultCatalogFake{options: tt.options, optionsErr: tt.optionsErr}
+			db := &planFaultCatalogFake{
+				options: tt.options, optionsErr: tt.optionsErr,
+				nDistinct: tt.nDistinct, nDistinctErr: tt.nDistinctErr,
+			}
 			got, err := InspectPlanFaultState(
 				context.Background(), db, "gsbench", ScenarioCode(602),
 			)
@@ -174,6 +192,9 @@ func TestInspectPlanFaultState602UsesOnlyLookupColumnOptions(t *testing.T) {
 			}
 			if got.State != tt.want {
 				t.Fatalf("inspection=%+v want state=%s", got, tt.want)
+			}
+			if got.NeedsOverrideReset != tt.wantReset {
+				t.Fatalf("inspection=%+v want override reset=%t", got, tt.wantReset)
 			}
 			if got.Code != ScenarioCode(602) || got.Object != `"gsbench".plan_data.lookup_key` {
 				t.Fatalf("inspection identity=%+v", got)

@@ -1010,11 +1010,11 @@ func TestDatasetInitCatalogChecksAndValidatesExistingObjects(t *testing.T) {
 			t.Fatalf("existing object recreated: %s", statement)
 		}
 	}
-	if len(exec.validated) != 49 {
-		t.Fatalf("validated objects=%d want=49", len(exec.validated))
+	if len(exec.validated) != 50 {
+		t.Fatalf("validated objects=%d want=50", len(exec.validated))
 	}
-	if len(exec.migrated) != 33 {
-		t.Fatalf("migrated table checks=%d want=33", len(exec.migrated))
+	if len(exec.migrated) != 34 {
+		t.Fatalf("migrated table checks=%d want=34", len(exec.migrated))
 	}
 	if exec.recorded != datasetVersion {
 		t.Fatalf("recorded version=%q want=%q", exec.recorded, datasetVersion)

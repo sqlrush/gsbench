@@ -18,10 +18,11 @@ const (
 )
 
 type PlanFaultInspection struct {
-	Code   ScenarioCode
-	State  PlanFaultLiveState
-	Object string
-	Detail string
+	Code               ScenarioCode
+	State              PlanFaultLiveState
+	Object             string
+	Detail             string
+	NeedsOverrideReset bool
 }
 
 type planFaultCatalog interface {
@@ -46,7 +47,7 @@ func InspectPlanFaultState(
 	case ScenarioCode(601):
 		return inspectPlanFault601(ctx, db, quotedSchema, catalogSchema)
 	case ScenarioCode(602):
-		return inspectPlanFault602(ctx, db, quotedSchema)
+		return inspectPlanFault602(ctx, db, quotedSchema, catalogSchema)
 	default:
 		return PlanFaultInspection{}, fmt.Errorf(
 			"scenario %03d has no live plan fault inspection", code,
@@ -142,7 +143,8 @@ func inspectPlanFault601(
 func inspectPlanFault602(
 	ctx context.Context,
 	db planFaultCatalog,
-	quotedSchema string,
+	quotedSchema,
+	catalogSchema string,
 ) (PlanFaultInspection, error) {
 	const code = ScenarioCode(602)
 	inspection := PlanFaultInspection{
@@ -165,19 +167,57 @@ func inspectPlanFault602(
 		return inspection, nil
 	}
 
-	nDistinct, found := planFaultNDistinctOption(options)
+	nDistinctOverride, found := planFaultNDistinctOption(options)
 	switch {
-	case !found:
-		inspection.State = PlanFaultRestored
-		inspection.Detail = "n_distinct override is absent"
-	case nDistinct == "1":
+	case found && nDistinctOverride == "1":
 		inspection.State = PlanFaultPresent
 		inspection.Detail = "n_distinct override is 1"
+		inspection.NeedsOverrideReset = true
+		return inspection, nil
+	case found:
+		inspection.State = PlanFaultDrifted
+		inspection.Detail = "n_distinct override differs from fault value: " + nDistinctOverride
+		inspection.NeedsOverrideReset = true
+		return inspection, nil
+	}
+
+	var storedNDistinct float64
+	err = db.ScanReadOnly(
+		ctx,
+		`SELECT n_distinct FROM pg_stats
+			WHERE schemaname=$1 AND tablename='plan_data'
+			  AND attname='lookup_key' AND inherited=false`,
+		[]any{catalogSchema},
+		&storedNDistinct,
+	)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		inspection.State = PlanFaultPresent
+		inspection.Detail = "lookup_key statistics are absent"
+	case err != nil:
+		inspection.State = PlanFaultUnavailable
+		inspection.Detail = "stored cardinality probe: " + journalSafeErrorText(err.Error())
+	case storedNDistinct == 1:
+		inspection.State = PlanFaultPresent
+		inspection.Detail = "stored n_distinct is stale at 1; override is absent"
+	case lookupCardinalityIsBaseline(storedNDistinct):
+		inspection.State = PlanFaultRestored
+		inspection.Detail = fmt.Sprintf(
+			"stored n_distinct is %.6g and override is absent",
+			storedNDistinct,
+		)
 	default:
 		inspection.State = PlanFaultDrifted
-		inspection.Detail = "n_distinct override differs from fault value: " + nDistinct
+		inspection.Detail = fmt.Sprintf(
+			"stored n_distinct %.6g is neither the fault value nor baseline cardinality",
+			storedNDistinct,
+		)
 	}
 	return inspection, nil
+}
+
+func lookupCardinalityIsBaseline(value float64) bool {
+	return value <= -0.9 || value >= float64(planDataMinRows)
 }
 
 func planFaultSchemaNames(schema string) (quoted string, catalog string, err error) {

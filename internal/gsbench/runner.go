@@ -69,6 +69,14 @@ type runtimeEvidenceReporter interface {
 	RuntimeEvidence() []Evidence
 }
 
+// fastInterruptExiter marks workloads whose owned database sessions are the
+// cleanup boundary on an operator interrupt. Their contexts are canceled and
+// executeCommand closes the Database immediately after Runner returns, so the
+// runner must not wait for the normal synchronous Stop path.
+type fastInterruptExiter interface {
+	FastExitOnInterrupt() bool
+}
+
 type RunSummary struct {
 	RunID   string
 	Outcome Outcome
@@ -536,16 +544,20 @@ func (r *Runner) runOne(
 			}
 		}
 	}
-	cleanupTimeout := r.runtime.Config.Safety.QueryTimeout
-	if cleanupTimeout <= 0 {
-		cleanupTimeout = 30 * time.Second
-	}
-	if r.runtime.Config.Safety.AllowDatabaseRestart && cleanupTimeout < 3*time.Minute {
-		cleanupTimeout = 3 * time.Minute
-	}
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	defer cancel()
-	if scenario != nil {
+	fastInterrupted := ctx.Err() != nil && scenarioFastExitsOnInterrupt(scenario)
+	if scenario != nil && !fastInterrupted {
+		cleanupTimeout := r.runtime.Config.Safety.QueryTimeout
+		if cleanupTimeout <= 0 {
+			cleanupTimeout = 30 * time.Second
+		}
+		if r.runtime.Config.Safety.AllowDatabaseRestart && cleanupTimeout < 3*time.Minute {
+			cleanupTimeout = 3 * time.Minute
+		}
+		cleanupCtx, cancel := context.WithTimeout(
+			context.Background(),
+			cleanupTimeout,
+		)
+		defer cancel()
 		report(PhaseStop)
 		if err := scenario.Stop(cleanupCtx, r.runtime); err != nil {
 			fail(PhaseStop, err)
@@ -575,7 +587,7 @@ func (r *Runner) runOne(
 	for _, warning := range warnings {
 		result.Evidence = append(result.Evidence, warning.Evidence())
 	}
-	if len(warnings) != 0 && !executionFailed {
+	if len(warnings) != 0 && !executionFailed && result.Outcome == OutcomeSuccess {
 		result.Outcome = OutcomeCompletedWithWarnings
 		if result.Message == "" {
 			result.Message = "completed with advisory warnings"
@@ -598,6 +610,11 @@ func (r *Runner) runOne(
 	)
 	result.EndedAt = time.Now()
 	return result, scenario != nil
+}
+
+func scenarioFastExitsOnInterrupt(scenario Scenario) bool {
+	fast, ok := scenario.(fastInterruptExiter)
+	return ok && fast.FastExitOnInterrupt()
 }
 
 func runDurationElapsed(parentCtx, workloadCtx context.Context, err error) bool {

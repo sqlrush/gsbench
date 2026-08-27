@@ -176,7 +176,7 @@ func TestCLIVersionPrintsAuthor(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Author: WangYingJie <sqlrush@gmail.com>") {
 		t.Fatalf("stdout=%q", stdout.String())
 	}
-	if !strings.HasPrefix(stdout.String(), "gsbench v1.1.8\n") {
+	if !strings.HasPrefix(stdout.String(), "gsbench v1.1.9\n") {
 		t.Fatalf("version=%q", stdout.String())
 	}
 }
@@ -195,7 +195,7 @@ func TestCLIRejectsUnknownCommandAfterBanner(t *testing.T) {
 	}
 }
 
-func TestCLIHelpDocumentsThreeDigitScenarios(t *testing.T) {
+func TestCLIHelpPublishesOnlyIndividuallyOptimizedScenarios(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := RunCLI(context.Background(), []string{"--help"}, &stdout, &stderr)
 	if code != 0 {
@@ -203,37 +203,43 @@ func TestCLIHelpDocumentsThreeDigitScenarios(t *testing.T) {
 	}
 	for _, token := range []string{
 		"GSBENCH_CONFIG", "-s", "-d", "gsbench scenarios",
-		"101=tp_cpu", "601=planchange_stats_target", "621=hardparse_literal_flood",
+		"gsbench help memory", "--plans-per-session N", "--cursors-per-session N",
+		"101=tp_cpu", "203=memory_sharedbuffer_churn",
+		"401=connection_pool", "601=planchange_stats_target",
+		"501=lock_row_chain", "507=lock_vacuum_blocks_ddl",
+		"540=lockmode_accessexclusive_self",
 	} {
 		if !strings.Contains(stdout.String(), token) {
 			t.Fatalf("help missing %q:\n%s", token, stdout.String())
 		}
 	}
-	if strings.Contains(stdout.String(), "\n  1=tp_cpu\n") {
-		t.Fatalf("help contains legacy scenario:\n%s", stdout.String())
-	}
-	if strings.Contains(stdout.String(), "lock_storm") {
-		t.Fatalf("help contains legacy token %q:\n%s", "lock_storm", stdout.String())
+	for _, unpublished := range []string{
+		"206=", "209=", "511=", "512=", "603=",
+		"621=hardparse_literal_flood", "lock_storm",
+	} {
+		if strings.Contains(stdout.String(), unpublished) {
+			t.Fatalf("help contains unpublished scenario %q:\n%s", unpublished, stdout.String())
+		}
 	}
 }
 
-func TestCLIHelpDocumentsIndependentPlanScenariosAndRestore(t *testing.T) {
+func TestCLIHelpKeepsGenericRestoreAndOnlyOptimizedPlanScenarios(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := RunCLI(context.Background(), []string{"help"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, stderr.String())
 	}
 	text := stdout.String()
 	for _, token := range []string{
-		"gsbench restore", "601=planchange_stats_target", "602=planchange_stats_lookup",
-		"603=planchange_stats_ndistinct", "604=planchange_stats_extended",
-		"605=planchange_index_drop", "606=planchange_index_shape",
-		"gsbench run 601 init --worker N --duration DURATION",
-		"gsbench run 601 fault", "gsbench run 601 recover",
-		"display-only recovery DDL/DML", "does not execute recovery SQL",
-		"--worker N", "601-606 init", "--workers alias",
+		"gsbench restore", "does not execute recovery SQL", "--worker N",
+		"--workers alias", "601=planchange_stats_target", "602=planchange_stats_lookup",
 	} {
 		if !strings.Contains(text, token) {
 			t.Errorf("help missing %q", token)
+		}
+	}
+	for _, token := range []string{"603=", "604=", "605=", "606="} {
+		if strings.Contains(text, token) {
+			t.Errorf("help exposes unoptimized plan scenario %q", token)
 		}
 	}
 }
@@ -321,12 +327,14 @@ func TestCLIHelpDocumentsPoolTargetPercent(t *testing.T) {
 	); code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, stderr.String())
 	}
-	for _, token := range []string{
-		"--percent N", "gsbench run 401 --percent",
-		"gsbench run 402 --percent",
-	} {
+	for _, token := range []string{"--percent N"} {
 		if !strings.Contains(stdout.String(), token) {
 			t.Errorf("help missing %q:\n%s", token, stdout.String())
+		}
+	}
+	for _, unpublished := range []string{"gsbench run 401", "gsbench run 402"} {
+		if strings.Contains(stdout.String(), unpublished) {
+			t.Errorf("help exposes unoptimized scenario command %q", unpublished)
 		}
 	}
 }
@@ -508,6 +516,26 @@ func TestParseCLIArgsSupportsMemoryWorkloadOverrides(t *testing.T) {
 	}
 }
 
+func TestParseCLIArgsSupportsOptimizedMemoryObjectOverrides(t *testing.T) {
+	options, err := ParseCLIArgs([]string{
+		"run", "207",
+		"--sessions=8",
+		"--work-mem=64MB",
+		"--plans-per-session=32",
+		"--cursors-per-session=48",
+		"--duration=30s",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.Sessions != 8 ||
+		options.WorkMemKB != 64*1024 ||
+		options.PlansPerSession != 32 ||
+		options.CursorsPerSession != 48 {
+		t.Fatalf("memory object options=%+v", options)
+	}
+}
+
 func TestParseCLIArgsSupportsLockWorkloadOverrides(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -646,11 +674,16 @@ func TestCLIHelpDocumentsFixedWorkerParameters(t *testing.T) {
 	}
 	for _, token := range []string{
 		"--workers N", "--work-mem VALUE", "--tp-workers N", "--ap-workers N",
-		"gsbench run 101 --workers", "gsbench run 103 --tp-workers",
-		"gsbench run 201 --workers", "gsbench run 202 --workers",
 	} {
 		if !strings.Contains(stdout.String(), token) {
 			t.Errorf("help missing %q:\n%s", token, stdout.String())
+		}
+	}
+	for _, unpublished := range []string{
+		"gsbench run 101", "gsbench run 103", "gsbench run 201", "gsbench run 202",
+	} {
+		if strings.Contains(stdout.String(), unpublished) {
+			t.Errorf("help exposes unoptimized scenario command %q", unpublished)
 		}
 	}
 }
@@ -1029,40 +1062,48 @@ func TestParseCLIArgsRejectsLegacyNumbersAndAliases(t *testing.T) {
 	}
 }
 
-func TestCLIScenariosListsStableCatalogWithoutDatabaseConnection(t *testing.T) {
+func TestCLIScenariosListsOnlyOptimizedCatalogWithoutDatabaseConnection(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := RunCLI(context.Background(), []string{"scenarios"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
 	text := stdout.String()
-	for _, token := range []string{"CODE  CATEGORY  NAME  RISK  APPLIES_TO", "101", "tp_cpu", "801", "vacuum_pressure"} {
+	for _, token := range []string{
+		"CODE  CATEGORY  NAME  RISK  APPLIES_TO",
+		"501", "lock_row_chain", "507", "lock_vacuum_blocks_ddl",
+		"540", "lockmode_accessexclusive_self",
+	} {
 		if !strings.Contains(text, token) {
 			t.Fatalf("catalog output missing %q:\n%s", token, text)
 		}
 	}
-	factories := DefaultScenarioFactories()
-	seen := make(map[ScenarioCode]bool, len(factories))
+	wantCodes := optimizedScenarioCodes()
+	want := make(map[ScenarioCode]bool, len(wantCodes))
+	for _, code := range wantCodes {
+		want[code] = true
+	}
+	seen := make(map[ScenarioCode]bool, len(want))
 	lines := strings.Split(strings.TrimSpace(text), "\n")
-	if got := len(lines) - 1; got != len(factories) {
-		t.Fatalf("scenario output rows=%d want implemented=%d", got, len(factories))
+	if got := len(lines) - 1; got != len(want) {
+		t.Fatalf("scenario output rows=%d want optimized=%d", got, len(want))
 	}
 	for _, line := range lines[1:] {
 		var code ScenarioCode
 		if _, err := fmt.Sscanf(line, "%d", &code); err != nil {
 			t.Fatalf("parse scenario line %q: %v", line, err)
 		}
-		if factories[code] == nil {
-			t.Fatalf("scenarios listed unimplemented code %03d", code)
+		if !want[code] {
+			t.Fatalf("scenarios listed unoptimized code %03d", code)
 		}
 		if seen[code] {
 			t.Fatalf("scenarios listed duplicate code %03d", code)
 		}
 		seen[code] = true
 	}
-	if len(seen) != len(factories) {
-		t.Fatalf("listed scenario count=%d want implemented=%d", len(seen), len(factories))
+	if len(seen) != len(want) {
+		t.Fatalf("listed scenario count=%d want optimized=%d", len(seen), len(want))
 	}
-	for code := range factories {
+	for code := range want {
 		if !seen[code] {
 			t.Errorf("implemented scenario %03d is missing", code)
 		}
@@ -1073,11 +1114,11 @@ func TestCLIScenariosListsStableCatalogWithoutDatabaseConnection(t *testing.T) {
 	for _, definition := range DefaultScenarioCatalog().Definitions() {
 		entry := fmt.Sprintf("\n  %03d=%s\n", definition.Code, definition.Name)
 		listed := strings.Contains(usage.String(), entry)
-		if (factories[definition.Code] != nil) != listed {
+		if want[definition.Code] != listed {
 			t.Errorf(
-				"usage listing for %03d implemented=%v listed=%v",
+				"usage listing for %03d optimized=%v listed=%v",
 				definition.Code,
-				factories[definition.Code] != nil,
+				want[definition.Code],
 				listed,
 			)
 		}

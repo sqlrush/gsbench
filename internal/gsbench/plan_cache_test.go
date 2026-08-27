@@ -267,3 +267,56 @@ func TestScenarioWorkloadStatementsCoverEveryRegisteredScenario(t *testing.T) {
 		})
 	}
 }
+
+func TestScenarioWorkloadStatementsCoverEveryOptimizedLockWithoutExplainingDDL(
+	t *testing.T,
+) {
+	runtime := &Runtime{Config: BenchConfig{
+		Data: DataConfig{Schema: "gsbench"},
+	}}
+	for _, code := range optimizedScenarioCodes() {
+		definition := DefaultScenarioCatalog().MustCode(code)
+		t.Run(definition.Name, func(t *testing.T) {
+			sqls, err := ScenarioWorkloadStatements(runtime, definition.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, sqlText := range sqls {
+				upper := strings.ToUpper(strings.TrimSpace(sqlText))
+				for _, forbidden := range []string{
+					"LOCK ", "ALTER ", "CREATE INDEX ", "VACUUM ",
+				} {
+					if strings.HasPrefix(upper, forbidden) {
+						t.Fatalf("non-explainable preflight SQL: %s", sqlText)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestOptimizedMemoryPlanPreflightStatementsAreLiteral(t *testing.T) {
+	runtime := &Runtime{Config: BenchConfig{
+		Data: DataConfig{Schema: "gsbench"},
+		MemoryWorkloads: MemoryWorkloadConfig{
+			SortWorkMemKB: defaultWorkMemKB,
+			HashWorkMemKB: defaultWorkMemKB,
+		},
+		MemoryResources: MemoryResourceConfig{TotalWorkMemKB: 16 * 1024},
+	}}
+	for _, code := range []ScenarioCode{203, 204, 205, 207, 208} {
+		definition := DefaultScenarioCatalog().MustCode(code)
+		sqls, err := ScenarioWorkloadStatements(runtime, definition.Name)
+		if err != nil {
+			t.Fatalf("scenario %03d: %v", code, err)
+		}
+		if len(sqls) == 0 {
+			t.Fatalf("scenario %03d has no preflight statements", code)
+		}
+		for _, sqlText := range sqls {
+			if workloadBindMarkerRE.MatchString(sqlText) {
+				t.Fatalf("scenario %03d contains bind marker: %s", code, sqlText)
+			}
+		}
+	}
+}

@@ -1,4 +1,4 @@
-# gsbench v1.1.8 配置手册
+# gsbench v1.1.9 配置手册
 
 发布包的基准配置是 [`configs/gsbench.cfg`](../../configs/gsbench.cfg)。建议复制后修改并保持 `0600` 权限；不要新增程序未读取的“占位配置”。安装和命令流程见[安装手册](INSTALL.md)。
 
@@ -74,9 +74,9 @@ validation_enabled = false
 - `ramp_interval`：控制器调节间隔，必须大于 0。
 - `profile`：只允许 `quick` 或 `stress`。
 - `dry_run`：只展示/检查动作，不执行工作负载修改；命令行 `--dry-run` 会覆盖它。
-- `validation_enabled`：兼容旧配置保留；v1.1.8 的适用性、容量、数据、元数据和计划检查始终为告警模式。
+- `validation_enabled`：兼容旧配置保留；v1.1.9 的适用性、容量、数据、元数据和计划检查始终为告警模式。
 
-v1.1.8 的检查策略：
+v1.1.9 的检查策略：
 
 - 运行前只读扫描模型、容量、物理大小、产品/拓扑、数据布局和执行计划；
 - 不符合预期时输出 `PRECHECK_WARN`，不自动优化，不阻挡场景；
@@ -103,7 +103,7 @@ gsbench run 601 fault --config /absolute/path/gsbench.cfg
 gsbench run 601 recover --config /absolute/path/gsbench.cfg
 ```
 
-602–606 使用相同语法并替换为同一个编号。`fault` 必须在对应 `init` 存活且显示 `RUNNING` 后启动；`recover` 在 `init` 退出后仍可执行，但只展示该编号的恢复 DDL/DML，不执行恢复。
+602–606 使用相同语法并替换为同一个编号。`fault` 必须在对应 `init` 存活且显示 `RUNNING` 后启动；`recover` 在 `init` 退出后仍可执行，但只展示该编号的恢复 DDL/DML，不执行恢复。602 正常注入后只需手工 ANALYZE；只有中断后残留 `n_distinct` override 时才会同时展示 RESET 和 ANALYZE。
 
 601 使用 `(lookup_key,dist_key)` 复合唯一索引按 lookup key 点查。缺少索引或定义不符只告警，gsbench 不再自动转换；`fault` 删除索引，`recover` 展示重建 DDL。未显式要求索引方法时，`btree` 与 Ustore 的 `ubtree` 等价；显式方法仍严格匹配。
 
@@ -148,7 +148,7 @@ allow_database_restart = false
 restart_command =
 ```
 
-- `max_connections`、`max_workers`、`profile_cap_gb`：旧版策略限制，v1.1.8 仅兼容读取并输出弃用告警，不裁剪目标。
+- `max_connections`、`max_workers`、`profile_cap_gb`：旧版策略限制，v1.1.9 仅兼容读取并输出弃用告警，不裁剪目标。
 - `query_timeout`：真实查询超时，必须大于 0。
 - `restore_timeout`：兼容旧恢复实现保留；只读恢复规划不会用它执行 DDL/DML。
 - `restore_on_exit`、`restore_original_role`：弃用配置；任何取值都不会触发自动恢复或角色恢复。
@@ -186,11 +186,30 @@ type = none
 |  | `work_mem` | 256MB | 每个 201 worker 的 `work_mem`；支持整数 kB/MB/GB，最小 64kB |
 | `scenario.memory_workmem_hash` | `workers` | 1 | 202 固定 Hash worker 数 |
 |  | `work_mem` | 256MB | 每个 202 worker 的 `work_mem`；支持整数 kB/MB/GB，最小 64kB |
+| `scenario.memory_sharedbuffer_churn` | `workers` | 1 | 203 轮换全表扫描会话数；每条语句以 `query_dop=1 EXPLAIN ANALYZE BUFFERS` 取得本语句 shared read/hit，证据/控制连接不计入 |
+| `scenario.memory_plancache_growth` | `sessions` | 1 | 204 长连接计划持有会话数 |
+|  | `plans_per_session` | 256 | 每个 204 会话准确创建并执行的 prepared plan 数，范围 1–512 |
+| `scenario.memory_session_context_growth` | `sessions` | 1 | 205 长事务 cursor 持有会话数 |
+|  | `cursors_per_session` | 256 | 每个 205 会话准确创建并 FETCH 的 cursor 数，范围 1–512 |
+| `scenario.memory_total_pressure` | `sessions` | 4 | 207 总会话数，至少 4；按 Sort、Hash、Plan、Cursor 顺序均分 |
+|  | `work_mem` | 64MB | 每个 Sort/Hash lane 会话的校准目标 |
+|  | `plans_per_session` | 64 | 每个 Plan lane 会话的 prepared plan 数，范围 1–512 |
+|  | `cursors_per_session` | 64 | 每个 Cursor lane 会话的 cursor 数，范围 1–512 |
+| `scenario.memory_retention` | `sessions` | 2 | 208 静默驻留会话总数，至少 2，拆分给 Plan/Cursor |
+|  | `plans_per_session` | 256 | 每个 Plan 驻留会话的 prepared plan 数，范围 1–512 |
+|  | `cursors_per_session` | 256 | 每个 Cursor 驻留会话的 cursor 数，范围 1–512 |
 | `scenario.lock_row_chain` | `sessions` | 2 | 501 workload 会话总数，包含 1 个 holder 和其余 waiter |
 |  | `chain_depth` | 1 | 501 每条人工等待链的最大深度，范围 1–5 |
 | `scenario.lock_table_exclusive` | `sessions` | 2 | 502 workload 会话总数，包含 1 个 holder 和其余 waiter |
 | `scenario.lock_ddl_wait` | `sessions` | 2 | 503 workload 会话总数，包含 1 个 holder 和其余 waiter |
-| `scenario.memory_total_pressure` | `workers` | 4 | 有界内存压力 worker 数，不代表主机内存百分比 |
+| `scenario.lock_deadlock` | `sessions` | 2 | 504 全部死锁参与会话；必须为 2–10 的偶数，死锁对数为 `sessions/2` |
+| `scenario.lock_ddl_blocks_dml` | `sessions` | 2 | 505：1 个未提交 DDL holder + `sessions-1` 个 DML waiter |
+| `scenario.lock_select_blocks_ddl` | `sessions` | 2 | 506：1 个 SELECT 事务 holder + `sessions-1` 个唯一 DDL waiter |
+| `scenario.lock_vacuum_blocks_ddl` | `sessions` | 2 | 507：1 个普通 VACUUM + `sessions-1` 个 DDL waiter；短暂 gate 不计数 |
+| `scenario.lock_ddl_blocks_vacuum` | `sessions` | 2 | 508：1 个真实未提交 DDL holder + `sessions-1` 个普通 VACUUM waiter |
+| `scenario.lock_createindex_blocks_dml` | `sessions` | 2 | 509：1 个未提交 CREATE INDEX holder + `sessions-1` 个 DML waiter |
+| `scenario.lock_dml_blocks_createindex` | `sessions` | 2 | 510：1 个 DML holder + `sessions-1` 个唯一 CREATE INDEX waiter |
+| `scenario.lock_mode_matrix` | `sessions` | 2 | 520–540：1 个指定模式 holder + `sessions-1` 个指定模式 waiter |
 | `scenario.connection_pool` | `target_percent` | 95 | 401 连接池目标百分比；CLI `--percent` 仅在选中 401 时覆盖 |
 |  | `idle_percent` | 60 | 目标连接中的 idle 比例 |
 |  | `idle_in_transaction_percent` | 20 | 目标连接中的 idle in transaction 比例 |
@@ -207,11 +226,24 @@ type = none
 gsbench run 101 --workers 16 --duration 60s
 gsbench run 102 --workers 4 --duration 60s
 gsbench run 103 --tp-workers 12 --ap-workers 2 --duration 60s
+gsbench run 203 --workers 1 --duration 2m
+gsbench run 204 --sessions 2 --plans-per-session 256 --duration 2m
+gsbench run 205 --sessions 2 --cursors-per-session 256 --duration 2m
+gsbench run 207 --sessions 4 --work-mem 64MB --plans-per-session 64 --cursors-per-session 64 --duration 2m
+gsbench run 208 --sessions 2 --plans-per-session 256 --cursors-per-session 256 --duration 1m
 gsbench run 401 --percent 90 --duration 5m
 gsbench run 402 --percent 90 --duration 5m
 gsbench run 501 --sessions 10 --chain-depth 3 --duration 1m
 gsbench run 502 --sessions 10 --duration 1m
 gsbench run 503 --sessions 10 --duration 1m
+gsbench run 504 --sessions 4 --duration 10s
+gsbench run 505 --sessions 4 --duration 30s
+gsbench run 506 --sessions 4 --duration 30s
+gsbench run 507 --sessions 2 --duration 30s
+gsbench run 508 --sessions 4 --duration 30s
+gsbench run 509 --sessions 4 --duration 30s
+gsbench run 510 --sessions 4 --duration 30s
+gsbench run 520 --sessions 4 --duration 30s
 ```
 
 CLI worker 参数覆盖上述场景配置。103 的总并发为 `tp_workers + ap_workers`；所有 worker 先建立独立 tagged session 并等待同一个启动屏障，加压计时开始后才统一执行。
@@ -226,7 +258,9 @@ CLI worker 参数覆盖上述场景配置。103 的总并发为 `tp_workers + ap
 
 201/202 的命令行覆盖一次只允许选择一个场景，例如 `gsbench run 201 --workers 8 --work-mem 256MB --duration 1m`。不同并发模型可以组合；旧版累计 worker/连接预算只输出告警，不再使用 `safety.max_connections` 拒绝运行。
 
-`--sessions` 只允许所选场景全部属于 501–503，并对每个所选场景分别生效。`--chain-depth` 要求选择中包含 501，只影响 501；502、503 不人工构造多层等待链。501 还要求 `sessions >= chain_depth + 1`。gsbench 自身的控制、元数据和观测连接不计入 `sessions`。
+`--sessions` 只允许所选场景全部属于已逐一优化的 501–510、520–540，并对每个所选场景分别生效，不是整条命令共享的总会话数。`--chain-depth` 要求选择中包含 501，只影响 501；501 还要求 `sessions >= chain_depth + 1`。504 的 `sessions` 是 2–10 的偶数；其余场景表示 1 个 holder 加 `sessions-1` 个 waiter。507 的短暂 gate、gsbench 控制连接、元数据连接和观测连接均不计入 `sessions`。
+
+504 的 `duration` 是建立全部等待环并获得数据库死锁检测结果的上限，证明完成后提前退出。505–510、520–540 的 `duration` 从所有预期直接等待边建立后开始计时；507 若普通 VACUUM 在该时间结束前完成则测试失败。正常结束按 waiter-first 顺序回滚并确认 tagged 会话和锁为零。对这些已优化锁场景按 Ctrl+C 时，gsbench 不等待同步清理流程，而是立即退出并关闭测试连接；未提交 DDL/DML 由数据库断连回滚，507 下次运行会无条件重建专用小表。
 
 ## 20 GiB 专用配置要点
 

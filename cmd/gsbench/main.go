@@ -27,9 +27,10 @@ func commandContextFromSignal(
 	return ctx
 }
 
-// commandContext turns the first Ctrl+C into graceful cancellation so Runner
-// can stop tagged workloads and restore state. Signal defaults are restored
-// immediately, so a second interrupt still terminates a stuck process.
+// commandContext turns the first Ctrl+C into cancellation. Optimized lock
+// workloads return without their normal synchronous Stop path so process exit
+// closes every tagged database session immediately. Signal defaults are
+// restored at once, so a second interrupt can still terminate a stuck driver.
 func commandContext() context.Context {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)

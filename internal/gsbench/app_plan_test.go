@@ -1501,6 +1501,30 @@ func TestRecordRunOutcomeFinishesAtStopWithoutRestore(t *testing.T) {
 	}
 }
 
+func TestRecordRunInterruptionPreservesPhaseAndMarksTerminal(t *testing.T) {
+	db := &planControlTestDB{}
+	err := recordRunInterruption(
+		context.Background(), db, "gsbench", "run-1",
+		"run interrupted; owned sessions disconnecting",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(db.execQuery, "SET status=$1,detail=$2") ||
+		strings.Contains(db.execQuery, "phase=$") {
+		t.Fatalf("query=%q", db.execQuery)
+	}
+	for _, token := range []string{
+		"INTERRUPTED",
+		"run interrupted; owned sessions disconnecting",
+		"run-1",
+	} {
+		if !containsAnyString(db.execArgs, token) {
+			t.Fatalf("query=%q args=%v missing %q", db.execQuery, db.execArgs, token)
+		}
+	}
+}
+
 type zeroAffectedRunOutcomeExecutor struct{}
 
 func (zeroAffectedRunOutcomeExecutor) Exec(

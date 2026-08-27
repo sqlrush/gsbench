@@ -167,7 +167,7 @@ func TestMemorySpecialScenarioPlansCoverTheirLifecycleMechanisms(t *testing.T) {
 		t.Fatalf("total-memory plans=%d want=4", len(total))
 	}
 	joined := strings.Join(total, "\n")
-	for _, want := range []string{"ORDER BY payload", "JOIN", "customer_id=$1", "mod(id,97)"} {
+	for _, want := range []string{"ORDER BY payload", "JOIN", "customer_id=0", "mod(id,97)=0"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("total-memory plans missing %q:\n%s", want, joined)
 		}

@@ -48,6 +48,18 @@ func TestBusinessLockDefinitionsUseVacuumAndCreateIndexWorkloads(t *testing.T) {
 	if !strings.Contains(strings.Join(defs[508].WaiterSQL, "\n"), "VACUUM") {
 		t.Fatalf("508 waiter=%v", defs[508].WaiterSQL)
 	}
+	if !strings.Contains(strings.Join(defs[508].HolderSQL, "\n"), "ALTER TABLE") ||
+		strings.Contains(strings.Join(defs[508].HolderSQL, "\n"), "LOCK TABLE") {
+		t.Fatalf("508 must use real DDL holder: %v", defs[508].HolderSQL)
+	}
+	if defs[508].HolderMode != "AccessExclusive" ||
+		defs[508].WaiterMode != "AccessShare" {
+		t.Fatalf(
+			"508 modes=%s/%s want real observed AccessExclusive/AccessShare",
+			defs[508].HolderMode,
+			defs[508].WaiterMode,
+		)
+	}
 	if !strings.Contains(strings.Join(defs[509].HolderSQL, "\n"), "CREATE INDEX") {
 		t.Fatalf("509 holder=%v", defs[509].HolderSQL)
 	}
@@ -93,7 +105,7 @@ func TestCreateIndexLockUpdatesVacuumVersionColumn(t *testing.T) {
 				update = statement
 			}
 		}
-		if !strings.Contains(update, "vacuum_targets SET version=version+1") || strings.Contains(update, "value=value+1") {
+		if !strings.Contains(update, "vacuum_hold_targets SET version=version+1") || strings.Contains(update, "value=value+1") {
 			t.Fatalf("code=%d update=%s", code, update)
 		}
 	}

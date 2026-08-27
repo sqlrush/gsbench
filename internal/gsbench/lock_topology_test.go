@@ -180,13 +180,20 @@ func TestConfigureDDLWaitDefinitionUsesUniqueSafeColumns(t *testing.T) {
 	columnRE := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	columns := map[string]struct{}{}
 	for index, waiter := range configured.Waiters {
-		if len(waiter.WaitSQL) != 1 {
+		ddlIndex := 0
+		if index > 0 {
+			ddlIndex = 1
+			if len(waiter.WaitSQL) != 2 || waiter.WaitSQL[0] !=
+				"LOCK TABLE gsbench.lock_ddl_targets IN ACCESS EXCLUSIVE MODE" {
+				t.Fatalf("additional waiter=%+v", waiter)
+			}
+		} else if len(waiter.WaitSQL) != 1 {
 			t.Fatalf("waiter=%+v", waiter)
 		}
-		fields := strings.Fields(waiter.WaitSQL[0])
+		fields := strings.Fields(waiter.WaitSQL[ddlIndex])
 		if len(fields) != 7 || fields[0] != "ALTER" || fields[1] != "TABLE" ||
 			fields[3] != "ADD" || fields[4] != "COLUMN" || fields[6] != "integer" {
-			t.Fatalf("DDL=%q fields=%v", waiter.WaitSQL[0], fields)
+			t.Fatalf("DDL=%q fields=%v", waiter.WaitSQL[ddlIndex], fields)
 		}
 		column := fields[5]
 		if !columnRE.MatchString(column) || strings.Contains(column, "run-1") {
@@ -212,5 +219,142 @@ func TestConfigureRowChainDefinitionRejectsMoreSessionsThanRows(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "10,000") {
 		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestConfigureOptimizedDirectLocksBuildsRequestedWaiters(t *testing.T) {
+	for _, test := range []struct {
+		code     ScenarioCode
+		sessions int
+		config   LockWorkloadConfig
+	}{
+		{505, 3, LockWorkloadConfig{DDLBlocksDMLSessions: 3}},
+		{506, 4, LockWorkloadConfig{SelectBlocksDDLSessions: 4}},
+		{508, 5, LockWorkloadConfig{DDLBlocksVacuumSessions: 5}},
+		{509, 6, LockWorkloadConfig{CreateIndexBlocksDMLSessions: 6}},
+		{510, 7, LockWorkloadConfig{DMLBlocksCreateIndexSessions: 7}},
+	} {
+		t.Run(string(rune(test.code)), func(t *testing.T) {
+			configured, err := configureLockDefinition(
+				businessLockDefinitionForTest(t, test.code),
+				test.config,
+				"gsbench",
+				"run-1",
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if configured.RequestedSessions != test.sessions ||
+				len(configured.Waiters) != test.sessions-1 ||
+				len(configured.ExpectedEdges) != test.sessions-1 {
+				t.Fatalf("configured=%+v", configured)
+			}
+			for index, waiter := range configured.Waiters {
+				wantTag := "waiter-" + string(rune('1'+index))
+				if waiter.Tag != wantTag || waiter.BlockerTag != "blocker" {
+					t.Fatalf("waiter=%+v", waiter)
+				}
+			}
+		})
+	}
+}
+
+func TestConfigureDDLAndIndexWaitersUseUniqueRunOwnedNames(t *testing.T) {
+	for _, test := range []struct {
+		code   ScenarioCode
+		config LockWorkloadConfig
+		token  string
+	}{
+		{506, LockWorkloadConfig{SelectBlocksDDLSessions: 4}, "ADD COLUMN"},
+		{510, LockWorkloadConfig{DMLBlocksCreateIndexSessions: 4}, "CREATE INDEX"},
+	} {
+		configured, err := configureLockDefinition(
+			businessLockDefinitionForTest(t, test.code),
+			test.config,
+			"gsbench",
+			"run-1",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]bool{}
+		for index, waiter := range configured.Waiters {
+			statementIndex := 0
+			if test.code == 506 && index > 0 {
+				statementIndex = 1
+				if len(waiter.WaitSQL) != 2 ||
+					waiter.WaitSQL[0] != "LOCK TABLE gsbench.lock_ddl_targets IN ACCESS EXCLUSIVE MODE" {
+					t.Fatalf("scenario %03d additional waiter=%+v", test.code, waiter)
+				}
+			} else if len(waiter.WaitSQL) != 1 {
+				t.Fatalf("scenario %03d waiter=%+v", test.code, waiter)
+			}
+			statement := waiter.WaitSQL[statementIndex]
+			if !strings.Contains(statement, test.token) {
+				t.Fatalf("scenario %03d waiter=%+v", test.code, waiter)
+			}
+			if seen[statement] {
+				t.Fatalf("scenario %03d duplicated SQL %q", test.code, statement)
+			}
+			seen[statement] = true
+			if !waiter.Transactional {
+				t.Fatalf("scenario %03d DDL waiter is not transactional", test.code)
+			}
+		}
+	}
+}
+
+func TestConfigureLockModeMatrixBuildsOneHolderAndNMinusOneWaiters(t *testing.T) {
+	definition := TableLockMatrixDefinitions("gsbench")[0]
+	configured, err := configureLockDefinition(
+		definition,
+		LockWorkloadConfig{LockModeMatrixSessions: 4},
+		"gsbench",
+		"run-1",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.RequestedSessions != 4 || len(configured.Waiters) != 3 {
+		t.Fatalf("configured=%+v", configured)
+	}
+	for _, waiter := range configured.Waiters {
+		if !waiter.Transactional ||
+			!strings.Contains(waiter.WaitSQL[0], "ACCESS EXCLUSIVE") {
+			t.Fatalf("waiter=%+v", waiter)
+		}
+	}
+}
+
+func TestConfigureDeadlockBuildsIndependentPairs(t *testing.T) {
+	configured, err := configureLockDefinition(
+		businessLockDefinitionForTest(t, 504),
+		LockWorkloadConfig{DeadlockSessions: 4},
+		"gsbench",
+		"run-1",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.RequestedSessions != 4 ||
+		len(configured.DeadlockPairs) != 2 {
+		t.Fatalf("configured=%+v", configured)
+	}
+	seenSQL := map[string]bool{}
+	for index, pair := range configured.DeadlockPairs {
+		wantA := "pair-" + string(rune('1'+index)) + "-a"
+		wantB := "pair-" + string(rune('1'+index)) + "-b"
+		if pair.FirstTag != wantA || pair.SecondTag != wantB {
+			t.Fatalf("pair=%+v want tags %s/%s", pair, wantA, wantB)
+		}
+		for _, statement := range append(
+			append([]string{}, pair.FirstSQL...),
+			pair.SecondSQL...,
+		) {
+			seenSQL[statement] = true
+		}
+	}
+	if len(seenSQL) != 4 {
+		t.Fatalf("deadlock pairs reused row SQL: %v", seenSQL)
 	}
 }

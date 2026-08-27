@@ -21,6 +21,60 @@ type recordingClose struct {
 	name   string
 }
 
+type noOpLockClose struct{}
+
+func (noOpLockClose) Close() error { return nil }
+
+type recordingDeadlockTx struct {
+	events *[]string
+	tag    string
+}
+
+type scriptedDeadlockTx struct {
+	tag     string
+	calls   atomic.Int32
+	reverse chan struct{}
+	once    *atomic.Bool
+}
+
+func (t *scriptedDeadlockTx) ExecContext(
+	ctx context.Context,
+	_ string,
+	_ ...any,
+) (sql.Result, error) {
+	if t.calls.Add(1) == 1 {
+		return nil, nil
+	}
+	if strings.HasSuffix(t.tag, "-b") {
+		if t.once.CompareAndSwap(false, true) {
+			close(t.reverse)
+		}
+		return nil, deadlockError{state: "40P01"}
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-t.reverse:
+		return nil, nil
+	}
+}
+
+func (t *scriptedDeadlockTx) Rollback() error { return nil }
+
+func (t *recordingDeadlockTx) ExecContext(
+	_ context.Context,
+	statement string,
+	_ ...any,
+) (sql.Result, error) {
+	*t.events = append(*t.events, "exec_"+t.tag+":"+statement)
+	return nil, nil
+}
+
+func (t *recordingDeadlockTx) Rollback() error {
+	*t.events = append(*t.events, "rollback_"+t.tag)
+	return nil
+}
+
 func (c recordingClose) Close() error {
 	*c.events = append(*c.events, "close_"+c.name)
 	return nil
@@ -219,6 +273,254 @@ func TestDeadlockRequiresDatabaseErrorAndTwoEdgeCycle(t *testing.T) {
 	}
 }
 
+func TestConfiguredDeadlockRequiresEveryPairAndExactlyOneVictim(t *testing.T) {
+	definition := LockDefinition{
+		Code: 504, Name: "lock_deadlock", RequestedSessions: 4,
+		Object: "lock_targets", HolderMode: "Exclusive", WaiterMode: "Share",
+		DeadlockPairs: []LockDeadlockPair{
+			{FirstTag: "pair-1-a", SecondTag: "pair-1-b"},
+			{FirstTag: "pair-2-a", SecondTag: "pair-2-b"},
+		},
+	}
+	evidence := []LockEvidence{
+		{Object: "lock_targets", LockType: "transactionid", HolderMode: "Exclusive", WaiterMode: "Share", BlockerTag: "pair-1-a", WaiterTag: "pair-1-b"},
+		{Object: "lock_targets", LockType: "transactionid", HolderMode: "Exclusive", WaiterMode: "Share", BlockerTag: "pair-1-b", WaiterTag: "pair-1-a"},
+		{Object: "lock_targets", LockType: "transactionid", HolderMode: "Exclusive", WaiterMode: "Share", BlockerTag: "pair-2-a", WaiterTag: "pair-2-b"},
+		{Object: "lock_targets", LockType: "transactionid", HolderMode: "Exclusive", WaiterMode: "Share", BlockerTag: "pair-2-b", WaiterTag: "pair-2-a"},
+	}
+	states := []deadlockPairOutcome{
+		{FirstErr: deadlockError{state: "40P01"}},
+		{SecondErr: deadlockError{state: "40P01"}},
+	}
+	result := verifyConfiguredDeadlocks(definition, evidence, states)
+	if result.Outcome != OutcomeSuccess {
+		t.Fatalf("result=%+v", result)
+	}
+	metrics := map[string]Evidence{}
+	for _, item := range result.Evidence {
+		metrics[item.Metric] = item
+	}
+	if metrics["deadlock_pairs"].Target != 2 ||
+		metrics["deadlock_pairs"].Actual != 2 ||
+		metrics["deadlock_victims"].Actual != 2 {
+		t.Fatalf("metrics=%+v", metrics)
+	}
+
+	states[1].FirstErr = deadlockError{state: "40P01"}
+	if got := verifyConfiguredDeadlocks(
+		definition,
+		evidence,
+		states,
+	); got.Outcome == OutcomeSuccess {
+		t.Fatalf("two victims in one pair reported success: %+v", got)
+	}
+
+	states[1].FirstErr = nil
+	if got := verifyConfiguredDeadlocks(
+		definition,
+		evidence[:2],
+		states,
+	); got.Outcome == OutcomeSuccess {
+		t.Fatalf("missing second cycle reported success: %+v", got)
+	}
+
+	wrongMode := append([]LockEvidence(nil), evidence...)
+	wrongMode[0].WaiterMode = "Exclusive"
+	if got := verifyConfiguredDeadlocks(
+		definition,
+		wrongMode,
+		states,
+	); got.Outcome == OutcomeSuccess {
+		t.Fatalf("wrong-mode deadlock edge reported success: %+v", got)
+	}
+}
+
+func TestConfiguredDeadlockPrepareOpensAndPrimesEveryPair(t *testing.T) {
+	definition, err := configureLockDefinition(
+		businessLockDefinitionForTest(t, 504),
+		LockWorkloadConfig{DeadlockSessions: 4},
+		"gsbench",
+		"run-1",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewLockEngine(definition)
+	events := []string{}
+	engine.openDeadlockSession = func(
+		_ context.Context,
+		_ *Runtime,
+		tag string,
+	) (*lockDeadlockSession, error) {
+		return &lockDeadlockSession{
+			tag:  tag,
+			conn: recordingClose{events: &events, name: tag},
+			tx:   &recordingDeadlockTx{events: &events, tag: tag},
+		}, nil
+	}
+	if err := engine.prepareConfiguredDeadlocks(
+		context.Background(),
+		&Runtime{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	wantPrefixes := []string{
+		"exec_pair-1-a:", "exec_pair-1-b:",
+		"exec_pair-2-a:", "exec_pair-2-b:",
+	}
+	if len(events) != len(wantPrefixes) {
+		t.Fatalf("events=%v", events)
+	}
+	for index, prefix := range wantPrefixes {
+		if !strings.HasPrefix(events[index], prefix) {
+			t.Fatalf("events[%d]=%q want prefix %q", index, events[index], prefix)
+		}
+	}
+	if err := engine.Stop(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{
+		"rollback_pair-2-b", "close_pair-2-b",
+		"rollback_pair-2-a", "close_pair-2-a",
+		"rollback_pair-1-b", "close_pair-1-b",
+		"rollback_pair-1-a", "close_pair-1-a",
+	} {
+		found := false
+		for _, event := range events {
+			found = found || event == token
+		}
+		if !found {
+			t.Fatalf("cleanup missing %q: %v", token, events)
+		}
+	}
+}
+
+func TestConfiguredDeadlockRampProvesEveryIndependentPair(t *testing.T) {
+	definition, err := configureLockDefinition(
+		businessLockDefinitionForTest(t, 504),
+		LockWorkloadConfig{DeadlockSessions: 4},
+		"gsbench",
+		"run-1",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := NewLockEngine(definition)
+	reverses := map[string]chan struct{}{}
+	closed := map[string]*atomic.Bool{}
+	for _, pair := range definition.DeadlockPairs {
+		key := strings.TrimSuffix(pair.FirstTag, "-a")
+		reverses[key] = make(chan struct{})
+		closed[key] = &atomic.Bool{}
+	}
+	engine.openDeadlockSession = func(
+		_ context.Context,
+		_ *Runtime,
+		tag string,
+	) (*lockDeadlockSession, error) {
+		key := strings.TrimSuffix(strings.TrimSuffix(tag, "-a"), "-b")
+		return &lockDeadlockSession{
+			tag:  tag,
+			conn: noOpLockClose{},
+			tx: &scriptedDeadlockTx{
+				tag: tag, reverse: reverses[key], once: closed[key],
+			},
+		}, nil
+	}
+	engine.observe = func(
+		_ context.Context,
+		_ *Runtime,
+		definition LockDefinition,
+	) ([]LockEvidence, error) {
+		var evidence []LockEvidence
+		for _, pair := range definition.DeadlockPairs {
+			key := strings.TrimSuffix(pair.FirstTag, "-a")
+			evidence = append(evidence, LockEvidence{
+				Granted: false, Object: definition.Object,
+				LockType: "transactionid", HolderMode: definition.HolderMode,
+				WaiterMode: definition.WaiterMode, BlockerTag: pair.SecondTag,
+				WaiterTag: pair.FirstTag,
+			})
+			if closed[key].Load() {
+				evidence = append(evidence, LockEvidence{
+					Granted: false, Object: definition.Object,
+					LockType: "transactionid", HolderMode: definition.HolderMode,
+					WaiterMode: definition.WaiterMode, BlockerTag: pair.FirstTag,
+					WaiterTag: pair.SecondTag,
+				})
+			}
+		}
+		return evidence, nil
+	}
+	runtime := &Runtime{Database: &Database{}, RunID: "run-1"}
+	if err := engine.Prepare(context.Background(), runtime); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := engine.Ramp(ctx, runtime); err != nil {
+		t.Fatal(err)
+	}
+	result, err := engine.Verify(ctx, runtime)
+	if err != nil || result.Outcome != OutcomeSuccess {
+		t.Fatalf("result=%+v error=%v", result, err)
+	}
+	if err := engine.Stop(ctx, runtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfiguredDeadlockDurationIsHardProofLimit(t *testing.T) {
+	definition, err := configureLockDefinition(
+		businessLockDefinitionForTest(t, 504),
+		LockWorkloadConfig{DeadlockSessions: 2},
+		"gsbench",
+		"run-1",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := []string{}
+	engine := NewLockEngine(definition)
+	engine.openDeadlockSession = func(
+		_ context.Context,
+		_ *Runtime,
+		tag string,
+	) (*lockDeadlockSession, error) {
+		return &lockDeadlockSession{
+			tag: tag, conn: noOpLockClose{},
+			tx: &recordingDeadlockTx{events: &events, tag: tag},
+		}, nil
+	}
+	engine.observe = func(
+		context.Context,
+		*Runtime,
+		LockDefinition,
+	) ([]LockEvidence, error) {
+		return nil, nil
+	}
+	runtime := &Runtime{
+		Database: &Database{},
+		RunID:    "run-1",
+		Config: BenchConfig{Run: RunConfig{
+			Duration: 20 * time.Millisecond,
+		}},
+	}
+	if err := engine.Prepare(context.Background(), runtime); err != nil {
+		t.Fatal(err)
+	}
+	err = engine.Ramp(context.Background(), runtime)
+	if err == nil || !strings.Contains(err.Error(), "duration elapsed") {
+		t.Fatalf("ramp error=%v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("proof timeout must be an execution failure, got %v", err)
+	}
+	if err := engine.Stop(context.Background(), runtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLockEvidenceRetainsEdgesObservedAcrossPolls(t *testing.T) {
 	observed := appendLockEvidence(nil, []LockEvidence{{Granted: false, BlockerTag: "a", WaiterTag: "b"}})
 	observed = appendLockEvidence(observed, []LockEvidence{{Granted: false, BlockerTag: "b", WaiterTag: "a"}})
@@ -344,7 +646,8 @@ func TestConfiguredLockEvidenceCountsUniqueWaiterTags(t *testing.T) {
 	if got := verifyLock(definition, evidence); got.Outcome == OutcomeSuccess {
 		t.Fatalf("duplicate waiter satisfied target: %+v", got)
 	}
-	evidence = append(evidence, evidenceFor("waiter-3", "AccessShare"))
+	evidence[2] = evidenceFor("waiter-2", "AccessExclusive")
+	evidence = append(evidence, evidenceFor("waiter-3", "AccessExclusive"))
 	got := verifyLock(definition, evidence)
 	if got.Outcome != OutcomeSuccess {
 		t.Fatalf("three unique waiters failed: %+v", got)

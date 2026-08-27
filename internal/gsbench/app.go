@@ -52,9 +52,12 @@ func configOverridesFromCLI(options CLIOptions) Overrides {
 		ScenarioCodes: options.ScenarioCodes, Duration: options.Duration,
 		Workers: options.Workers, TPWorkers: options.TPWorkers,
 		APWorkers: options.APWorkers, WorkMemKB: options.WorkMemKB,
-		PoolPercent: options.PoolPercent,
-		Sessions:    options.Sessions, ChainDepth: options.ChainDepth,
-		Profile: options.Profile, DatasetBytes: options.DatasetBytes,
+		PoolPercent:       options.PoolPercent,
+		Sessions:          options.Sessions,
+		PlansPerSession:   options.PlansPerSession,
+		CursorsPerSession: options.CursorsPerSession,
+		ChainDepth:        options.ChainDepth,
+		Profile:           options.Profile, DatasetBytes: options.DatasetBytes,
 		DatasetSize: options.DatasetSize,
 	}
 	if options.DryRun {
@@ -891,6 +894,33 @@ func commandRunCore(
 		runtime.Catalog,
 		DefaultScenarioFactories(),
 	).Run(ctx, cfg.Run.ScenarioCodes)
+	if parent.Err() != nil {
+		metadataCtx, metadataCancel := context.WithTimeout(
+			context.WithoutCancel(parent),
+			100*time.Millisecond,
+		)
+		metadataErr := recordRunInterruption(
+			metadataCtx,
+			db,
+			cfg.Data.Schema,
+			runID,
+			"run interrupted; owned database sessions disconnecting",
+		)
+		metadataCancel()
+		if metadataErr != nil {
+			log.Warn("%s", (PrecheckWarning{
+				Check:    "run_metadata",
+				Object:   runID,
+				Actual:   metadataErr.Error(),
+				Expected: "interrupt_status_recorded",
+				Impact:   "fast_exit_continues; status_may_show_stale",
+			}).LogLine())
+		}
+		log.Warn(
+			"run interrupted; returning immediately so owned database sessions are disconnected",
+		)
+		return 1
+	}
 	if err := recordRunOutcome(
 		context.WithoutCancel(parent),
 		db,
@@ -3382,6 +3412,44 @@ func recordRunOutcome(
 	if affected != 1 {
 		return fmt.Errorf(
 			"record run outcome for %s updated %d rows, expected 1",
+			runID,
+			affected,
+		)
+	}
+	return nil
+}
+
+func recordRunInterruption(
+	ctx context.Context,
+	executor runOutcomeExecutor,
+	schema string,
+	runID string,
+	detail string,
+) error {
+	if executor == nil {
+		return fmt.Errorf("run interruption recorder is unavailable")
+	}
+	quotedSchema, ok := quoteDatasetSchema(schema)
+	if !ok {
+		return fmt.Errorf("unsafe dataset schema %q", schema)
+	}
+	result, err := executor.Exec(
+		ctx,
+		"UPDATE "+quotedSchema+".meta_runs "+
+			"SET status=$1,detail=$2,updated_at=current_timestamp "+
+			"WHERE run_id=$3",
+		"INTERRUPTED", detail, runID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read run interruption update count: %w", err)
+	}
+	if affected != 1 {
+		return fmt.Errorf(
+			"record run interruption for %s updated %d rows, expected 1",
 			runID,
 			affected,
 		)

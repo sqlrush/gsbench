@@ -97,6 +97,11 @@ func (s testCodeScenario) OwnsWorkloadDuration() bool {
 	return ok && owner.OwnsWorkloadDuration()
 }
 
+func (s testCodeScenario) FastExitOnInterrupt() bool {
+	fast, ok := s.Scenario.(fastInterruptExiter)
+	return ok && fast.FastExitOnInterrupt()
+}
+
 type testCodeExecutionScenario struct {
 	testCodeScenario
 	reporter executionReporter
@@ -290,6 +295,34 @@ type workloadCancelScenario struct {
 	fakeScenario
 	cancel context.CancelFunc
 	events *restoreBoundaryEvents
+}
+
+type fastInterruptScenario struct {
+	fakeScenario
+	started chan struct{}
+	stop    chan struct{}
+}
+
+func (*fastInterruptScenario) FastExitOnInterrupt() bool { return true }
+
+func (s *fastInterruptScenario) Hold(
+	ctx context.Context,
+	_ *Runtime,
+) error {
+	if err := s.record(PhaseHold); err != nil {
+		return err
+	}
+	close(s.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *fastInterruptScenario) Stop(
+	context.Context,
+	*Runtime,
+) error {
+	<-s.stop
+	return s.record(PhaseStop)
 }
 
 func (s *workloadCancelScenario) Ramp(
@@ -555,6 +588,28 @@ func TestRunnerTreatsLegacyValidationFlagAsAdvisory(t *testing.T) {
 		t.Fatalf("phases=%v want=%v", scenario.phases, want)
 	}
 	assertPrecheckWarning(t, summary.Results[0], "workload_plan")
+}
+
+func TestRunnerWarningDoesNotOverwriteDegradedVerificationOutcome(t *testing.T) {
+	scenario := &fakeScenario{
+		name:    "memory-evidence-unavailable",
+		outcome: OutcomeDegraded,
+	}
+	runtime := &Runtime{
+		RunID: "run-1",
+		PlanPreflight: func(context.Context, string, []string) error {
+			return errors.New("plan validation failed")
+		},
+	}
+	runner, codes := newTestRunner(t, runtime, []Scenario{scenario})
+
+	summary := runner.Run(context.Background(), codes)
+
+	if summary.Results[0].Outcome != OutcomeDegraded {
+		t.Fatalf("result=%+v", summary.Results[0])
+	}
+	assertPrecheckWarning(t, summary.Results[0], "workload_plan")
+	assertPrecheckWarning(t, summary.Results[0], "runtime_verification")
 }
 
 func TestRunnerVerificationFailureWarnsAndCompletes(t *testing.T) {
@@ -941,6 +996,34 @@ func TestRunnerCancellationStopsOwnedResourcesWithoutPersistentRestore(
 	}
 }
 
+func TestRunnerFastInterruptScenarioSkipsSynchronousStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	scenario := &fastInterruptScenario{
+		fakeScenario: fakeScenario{name: "lock_table_exclusive"},
+		started:      make(chan struct{}),
+		stop:         make(chan struct{}),
+	}
+	runner, codes := newTestRunner(t, &Runtime{}, []Scenario{scenario})
+	done := make(chan RunSummary, 1)
+	go func() { done <- runner.Run(ctx, codes) }()
+	<-scenario.started
+	cancel()
+	select {
+	case summary := <-done:
+		if summary.Outcome != OutcomeFailed {
+			t.Fatalf("summary=%+v", summary)
+		}
+		for _, phase := range scenario.phases {
+			if phase == PhaseStop {
+				t.Fatalf("fast interrupt ran synchronous Stop: %v", scenario.phases)
+			}
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(scenario.stop)
+		t.Fatal("runner waited for synchronous Stop after interrupt")
+	}
+}
+
 func TestRunnerDoesNotCallCoordinatorAfterRampFailure(t *testing.T) {
 	s := &fakeScenario{name: "one", failPhase: PhaseRamp, outcome: OutcomeSuccess}
 	service := &runnerRestoreService{result: RestoreSummary{
@@ -999,7 +1082,7 @@ func TestRunnerDoesNotPassAdvisoryOutcomeToCoordinator(t *testing.T) {
 		[]Scenario{scenario},
 	)
 
-	if summary.Outcome != OutcomeCompletedWithWarnings {
+	if summary.Outcome != OutcomeDegraded {
 		t.Fatalf("summary=%+v", summary)
 	}
 	if len(service.requests) != 0 {
@@ -1018,20 +1101,20 @@ func TestRunnerAggregatesWorstOutcome(t *testing.T) {
 		&Runtime{},
 		scenarios,
 	)
-	if summary.Outcome != OutcomeCompletedWithWarnings {
+	if summary.Outcome != OutcomeDegraded {
 		t.Fatalf("summary=%+v", summary)
 	}
 }
 
-func TestRunnerTreatsVerificationOutcomeStatesAsAdvisory(t *testing.T) {
+func TestRunnerPreservesVerificationOutcomeStates(t *testing.T) {
 	tests := []struct {
 		name     string
 		outcomes []Outcome
 		want     Outcome
 	}{
-		{"not applicable becomes advisory", []Outcome{OutcomeSuccess, OutcomeNotApplicable}, OutcomeCompletedWithWarnings},
-		{"not implemented becomes advisory", []Outcome{OutcomeNotApplicable, OutcomeNotImplemented}, OutcomeCompletedWithWarnings},
-		{"reported restore failure becomes advisory", []Outcome{OutcomeFailed, OutcomeRestoreFailed}, OutcomeCompletedWithWarnings},
+		{"not applicable does not hide success", []Outcome{OutcomeSuccess, OutcomeNotApplicable}, OutcomeSuccess},
+		{"not implemented remains terminal", []Outcome{OutcomeNotApplicable, OutcomeNotImplemented}, OutcomeNotImplemented},
+		{"reported restore failure remains terminal", []Outcome{OutcomeFailed, OutcomeRestoreFailed}, OutcomeRestoreFailed},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1374,7 +1457,7 @@ func TestDefaultScenarioFactoriesRegisterOnlyRunnableCatalogCodes(t *testing.T) 
 			t.Errorf("factory %03d returned %#v", code, scenario)
 		}
 	}
-	lockCodes := append(lockScenarioCodes(501, 506), lockScenarioCodes(508, 510)...)
+	lockCodes := lockScenarioCodes(501, 510)
 	for _, code := range append(lockCodes, lockScenarioCodes(520, 540)...) {
 		factory := factories[code]
 		if factory == nil {
@@ -1400,14 +1483,14 @@ func TestDefaultScenarioFactoriesRegisterOnlyRunnableCatalogCodes(t *testing.T) 
 		}
 	}
 	for _, code := range []ScenarioCode{
-		206, 209, 305, 341, 342, 343, 405, 507, 511, 512,
+		206, 209, 305, 341, 342, 343, 405, 511, 512,
 	} {
 		if factories[code] != nil {
 			t.Errorf("legacy/future scenario %03d is registered", code)
 		}
 	}
-	if len(factories) != 65 {
-		t.Fatalf("factory count=%d want=65", len(factories))
+	if len(factories) != 66 {
+		t.Fatalf("factory count=%d want=66", len(factories))
 	}
 }
 
@@ -1670,7 +1753,7 @@ func TestRunnerPopulatesCatalogEnvironmentAndRestoreEvidence(t *testing.T) {
 	).Run(context.Background(), []ScenarioCode{101})
 
 	result := got.Results[0]
-	if got.Outcome != OutcomeCompletedWithWarnings ||
+	if got.Outcome != OutcomeDegraded ||
 		result.ScenarioCode != 101 ||
 		result.Scenario != "tp_cpu" ||
 		result.Category != CategoryCPU ||
