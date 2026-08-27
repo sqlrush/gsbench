@@ -1,0 +1,13 @@
+product=gsbench
+version=v1.1.9
+source_commit=11bd298
+source_branch=main
+source_vcs_modified=false
+release_revision=r2
+build_date=2026-08-27
+go_version=go1.26.5
+target_os=linux
+target_arch=amd64,arm64
+cgo_enabled=0
+link_mode=static
+verification=go test ./...; go vet ./...; gofmt check; Linux AMD64 and ARM64 cross-build; ELF architecture verification; archive checksum and extraction verification

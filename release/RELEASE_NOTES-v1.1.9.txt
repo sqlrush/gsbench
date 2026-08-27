@@ -1,0 +1,13 @@
+gsbench v1.1.9
+
+- Publish detailed operator help only for the 45 individually optimized scenarios.
+- Optimize memory scenarios 203-205 and 207-208 with deterministic allocation, direct evidence, explicit limits, and immediate session cleanup.
+- Refactor lock scenarios 504-510 and 520-540 to prove exact blocker/waiter relationships and deterministic recovery.
+- Rebuild scenario 507 around a small deterministic VACUUM fixture, cost delay, and a temporary relation-lock gate instead of a large table.
+- Make Ctrl+C return promptly for optimized session-owned memory and lock workloads; disconnecting releases uncommitted state without background cleanup.
+- Keep distributed lock scenarios 511/512 cataloged but unavailable until a distributed validation environment is provided.
+- Change scenario 602 to preserve stale lookup_key statistics without leaving a persistent n_distinct override; recovery remains display-only.
+- Upgrade the managed dataset layout to version 4 for the optimized memory and lock fixtures.
+- Ship static Linux binaries for AMD64 and ARM64 with matching configuration and operator documentation.
+
+Source commit: 11bd298

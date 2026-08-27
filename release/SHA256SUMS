@@ -1,4 +1,10 @@
-222ae3b2cbf44e7883e1e83fec2b89c0f716883b0623a41e0c8d151e8b153b32  gsbench-v1.1.0-linux-amd64.tar.gz
-db1191c69c01c7019cfe5e75a6d548233ed07689d0d678358df974cb39640516  gsbench-v1.1.0-linux-arm64.tar.gz
-f9d924ffe72da8713308398fccebefec655eea08cec1e2800a462d2c7ba5e2fc  gsbench-scenarios-v1.1.0.xlsx
-55099c3cb5f530bacf71bdcc971948cd349fe094b8ca5a673e309b117575c5e7  INSTALL.md
+affd5e46472e04a5efd13bbbcc32996d9e0501b7e6ac8301f4d3e01abd875857  ./BUILD_INFO-v1.1.8.txt
+13c8c6ddc78b73a11afb04007d6745f5bdc43234ebd7bc065ca4284e3a7022d4  ./BUILD_INFO-v1.1.9.txt
+1b6c6444cab202b1fea8cf9f780e26cc4f3074b3ab0ec918a29bc06419ea8a49  ./INSTALL.md
+db90029b064f3332855c78ff6d874893ff4b76366e5f2092bd9a714270c44b0b  ./RELEASE_NOTES-v1.1.8.txt
+1e34a26dc0767031b7f4f669cccfb2abb747944de404d49fbeecffe449f23dcc  ./RELEASE_NOTES-v1.1.9.txt
+f9d924ffe72da8713308398fccebefec655eea08cec1e2800a462d2c7ba5e2fc  ./gsbench-scenarios-v1.1.0.xlsx
+222ae3b2cbf44e7883e1e83fec2b89c0f716883b0623a41e0c8d151e8b153b32  ./gsbench-v1.1.0-linux-amd64.tar.gz
+db1191c69c01c7019cfe5e75a6d548233ed07689d0d678358df974cb39640516  ./gsbench-v1.1.0-linux-arm64.tar.gz
+a8aa8d6e16f2ba84f5277984cbabf6f10f15dca49092e95626bd2c94d0e843ae  ./gsbench-v1.1.9-linux-amd64.tar.gz
+e2ebcd3f887b2bc03db4492127e284c1ebef2ebd36bdc3d0170e02f381955a69  ./gsbench-v1.1.9-linux-arm64.tar.gz
